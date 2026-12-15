@@ -20,6 +20,8 @@ __init__.py
 # ignore some IDE related files
 *.xcodeproj
 .vscode
+*.root
 
 #ignore mac specific file
 .DS_Store
+*.root

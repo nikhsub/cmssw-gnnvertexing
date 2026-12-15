@@ -184,7 +184,7 @@ def main():
                     for li in (zeds["lepton1Idx"][event][zi], zeds["lepton2Idx"][event][zi]):
                         if li < 0 or li >= nleptons or not leptons["passFull"][event][li]:
                             raise AssertionError(f"Best Higgs constituent is not selected in event {event}")
-                        if not any(links["ctxLeptonIdx"][event][r] == li for r in rows):
+                        if not by_lepton[li]:
                             raise AssertionError(f"Best Higgs constituent has no association rows in event {event}")
 
     print(f"Validated lepton-track links in {tree.num_entries} events")
