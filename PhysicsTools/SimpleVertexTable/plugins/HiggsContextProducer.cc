@@ -47,16 +47,22 @@ namespace {
     int sourceType = 0;  // 0 muon, 1 electron
     int sourceIndex = -1;
     unsigned int sourceProductId = 0;
+    unsigned int sourceProcessIndex = 0, sourceProductIndex = 0;
     int pdgId = 0;
     int charge = 0;
     reco::Candidate::LorentzVector bare;
     reco::Candidate::LorentzVector dressed;
-    double rawPt = 0.;
+    double rawPt = 0., rawEta = kMissing, mvaEtaSC = kMissing;
     double dxy = kMissing, dz = kMissing, sip3d = kMissing;
+    double isoCharged = kMissing, isoNeutral = kMissing, isoPhoton = kMissing, isoPU = kMissing;
     double isoRaw = kMissing, isoFsr = kMissing;
     double mvaRaw = kMissing, mvaScore = kMissing;
     int mvaCategory = -1;
     int fsrIndex = -1;
+    double muonCorrectionFactor = 1.;
+    int validP4 = 0, validDxy = 0, validDz = 0, validSIP = 0, validIsolation = 0;
+    int validMVA = 0, correctionApplied = 0, passFSRAssociation = 0;
+    int isPFMuon = 0, isGlobalMuon = 0, isTrackerMuon = 0, matchedStations = 0, highPtId = 0;
     int passKinematic = 0, passImpact = 0, passId = 0, passIsolation = 0, passFull = 0;
   };
 
@@ -67,7 +73,7 @@ namespace {
     float relIso = kMissing;
     float dr = kMissing;
     float drEt2 = kMissing;
-  int selected = 0;
+    int selected = 0;
     reco::Candidate::LorentzVector p4;
   };
 
@@ -104,6 +110,10 @@ namespace {
   }
 
   bool finite(double x) { return std::isfinite(x); }
+  bool validP4(const reco::Candidate::LorentzVector& p4) {
+    return finite(p4.px()) && finite(p4.py()) && finite(p4.pz()) && finite(p4.energy()) &&
+           finite(p4.mass()) && p4.energy() > 0.;
+  }
 }
 
 class HiggsContextProducer : public edm::global::EDProducer<> {
@@ -116,11 +126,13 @@ public:
         verticesToken_(consumes<reco::VertexCollection>(cfg.getParameter<edm::InputTag>("primaryVertices"))),
         mvaRawToken_(consumes<edm::ValueMap<float>>(cfg.getParameter<edm::InputTag>("electronMvaRaw"))),
         mvaCategoryToken_(consumes<edm::ValueMap<int>>(cfg.getParameter<edm::InputTag>("electronMvaCategory"))),
-        ttBuilderToken_(esConsumes(edm::ESInputTag("", "TransientTrackBuilder"))),
+        ttBuilderToken_(esConsumes<TransientTrackBuilder, TransientTrackRecord>(edm::ESInputTag("", "TransientTrackBuilder"))),
         isMC_(cfg.getParameter<bool>("isMC")),
         signalMassMin_(cfg.getParameter<double>("signalMassMin")),
         signalMassMax_(cfg.getParameter<double>("signalMassMax")),
         roccor_(cfg.getParameter<edm::FileInPath>("rochesterFile").fullPath()) {
+    if (!finite(signalMassMin_) || !finite(signalMassMax_) || signalMassMin_ > signalMassMax_)
+      throw cms::Exception("Configuration") << "Higgs signal window must have finite, ordered inclusive bounds";
     produces<nanoaod::FlatTable>("CtxLepton");
     produces<nanoaod::FlatTable>("CtxFSRPhoton");
     produces<nanoaod::FlatTable>("CtxZ");
@@ -153,10 +165,14 @@ public:
     const auto mvaRaw = event.getHandle(mvaRawToken_);
     const auto mvaCategory = event.getHandle(mvaCategoryToken_);
 
-    const bool electronInputs = electrons.isValid() && correctedElectrons.isValid() && mvaRaw.isValid() && mvaCategory.isValid();
+    const bool electronRowAlignmentValid = electrons.isValid() && correctedElectrons.isValid() &&
+                                           electrons->size() == correctedElectrons->size();
+    const bool electronMvaInputsValid = mvaRaw.isValid() && mvaCategory.isValid();
+    const bool electronInputs = electronRowAlignmentValid && electronMvaInputsValid;
     const bool muonInputs = muons.isValid();
     const bool photonInputs = packed.isValid();
-    const bool pvValid = vertices.isValid() && !vertices->empty() && !vertices->front().isFake();
+    const bool pvValid = vertices.isValid() && !vertices->empty() && !vertices->front().isFake() &&
+                         finite(vertices->front().x()) && finite(vertices->front().y()) && finite(vertices->front().z());
     const reco::Vertex* pv = pvValid ? &vertices->front() : nullptr;
     const auto& ttBuilder = setup.getData(ttBuilderToken_);
 
@@ -166,58 +182,78 @@ public:
         const auto& mu = (*muons)[i];
         Lepton l;
         l.sourceType = 0; l.sourceIndex = i; l.sourceProductId = muons.id().id();
-        l.pdgId = mu.pdgId(); l.charge = mu.charge(); l.rawPt = mu.pt();
-        const auto* trk = mu.muonBestTrack().isNonnull() ? mu.muonBestTrack().get() : nullptr;
+        l.sourceProcessIndex = muons.id().processIndex(); l.sourceProductIndex = muons.id().productIndex();
+        l.pdgId = mu.pdgId(); l.charge = mu.charge(); l.rawPt = mu.pt(); l.rawEta = mu.eta();
+        l.isPFMuon = mu.isPFMuon(); l.isGlobalMuon = mu.isGlobalMuon(); l.isTrackerMuon = mu.isTrackerMuon();
+        l.matchedStations = mu.numberOfMatchedStations();
+        const auto* trk = mu.muonBestTrack().isNonnull() && mu.muonBestTrack().isAvailable() ? mu.muonBestTrack().get() : nullptr;
         if (trk && pv) {
-          l.dxy = trk->dxy(pv->position());
-          l.dz = trk->dz(pv->position());
+          l.dxy = trk->dxy(pv->position()); l.validDxy = finite(l.dxy);
+          l.dz = trk->dz(pv->position()); l.validDz = finite(l.dz);
           const auto ip = IPTools::absoluteImpactParameter3D(ttBuilder.build(mu.muonBestTrack()), *pv);
-          if (ip.first && ip.second.error() > 0.) l.sip3d = std::abs(ip.second.value() / ip.second.error());
+          if (ip.first && finite(ip.second.value()) && finite(ip.second.error()) && ip.second.error() > 0.) {
+            l.sip3d = std::abs(ip.second.value() / ip.second.error());
+            l.validSIP = finite(l.sip3d);
+          }
         }
-        const auto iso = mu.pfIsolationR04();
-        l.bare = correctedMuonP4(mu, event, i);
-        l.isoRaw = (iso.sumChargedHadronPt + std::max(0., iso.sumNeutralHadronEt + iso.sumPhotonEt - 0.5 * iso.sumPUPt)) / std::max(l.bare.pt(), 1.e-6);
+        l.bare = correctedMuonP4(mu, event, i, l.muonCorrectionFactor, l.correctionApplied);
+        l.validP4 = validP4(l.bare);
+        const auto iso = mu.pfIsolationR03();
+        l.isoCharged = iso.sumChargedHadronPt; l.isoNeutral = iso.sumNeutralHadronEt;
+        l.isoPhoton = iso.sumPhotonEt; l.isoPU = iso.sumPUPt;
+        l.validIsolation = finite(l.isoCharged) && finite(l.isoNeutral) && finite(l.isoPhoton) && finite(l.isoPU) && l.validP4 && l.bare.pt() > 0.;
+        if (l.validIsolation)
+          l.isoRaw = (l.isoCharged + std::max(0., l.isoNeutral + l.isoPhoton - 0.5 * l.isoPU)) / l.bare.pt();
         l.dressed = l.bare;
-        l.passKinematic = (l.bare.pt() > 5. && std::abs(mu.eta()) < 2.4);
-        l.passImpact = pv && std::abs(l.dxy) < 0.5 && std::abs(l.dz) < 1. && finite(l.sip3d) && l.sip3d < 4.;
+        l.passKinematic = l.validP4 && l.bare.pt() > 5. && std::abs(l.bare.eta()) < 2.4;
+        l.passImpact = l.validDxy && l.validDz && l.validSIP && std::abs(l.dxy) < 0.5 && std::abs(l.dz) < 1. && l.sip3d < 4.;
         const bool highPt = l.bare.pt() > 200. &&
                             (mu.passed(reco::Muon::CutBasedIdGlobalHighPt) || mu.passed(reco::Muon::CutBasedIdTrkHighPt));
-        l.passId = (mu.isPFMuon() || highPt) && (mu.isGlobalMuon() || (mu.isTrackerMuon() && mu.numberOfMatchedStations() > 0));
-        l.isoFsr = l.isoRaw;
-        l.passIsolation = l.isoFsr < 0.35;
-        l.passFull = l.passKinematic && l.passImpact && l.passId && l.passIsolation;
+        l.highPtId = highPt;
+        l.passId = (l.isPFMuon || highPt) && (l.isGlobalMuon || (l.isTrackerMuon && l.matchedStations > 0));
+        l.passFSRAssociation = l.passKinematic && l.passImpact &&
+                               (l.isGlobalMuon || (l.isTrackerMuon && l.matchedStations > 0));
         leptons.push_back(l);
       }
     }
-    if (electronInputs) {
-      if (correctedElectrons->size() != electrons->size())
-        throw cms::Exception("HiggsContext") << "Corrected and source electron collections must have identical row order and size";
+    if (electronRowAlignmentValid) {
       for (std::size_t i = 0; i < electrons->size(); ++i) {
         const auto& el = (*electrons)[i];
         const auto& cel = (*correctedElectrons)[i];
         Lepton l;
         l.sourceType = 1; l.sourceIndex = i; l.sourceProductId = electrons.id().id();
-        l.pdgId = el.pdgId(); l.charge = el.charge(); l.rawPt = el.pt();
+        l.sourceProcessIndex = electrons.id().processIndex(); l.sourceProductIndex = electrons.id().productIndex();
+        l.pdgId = el.pdgId(); l.charge = el.charge(); l.rawPt = el.pt(); l.rawEta = el.eta();
+        if (el.superCluster().isNonnull()) l.mvaEtaSC = el.superCluster()->eta();
         l.bare = cel.p4(); l.dressed = l.bare;
+        l.validP4 = validP4(l.bare); l.correctionApplied = l.validP4;
         const auto track = el.gsfTrack();
-        if (track.isNonnull() && pv) {
-          l.dxy = track->dxy(pv->position());
-          l.dz = track->dz(pv->position());
+        if (track.isNonnull() && track.isAvailable() && pv) {
+          l.dxy = track->dxy(pv->position()); l.validDxy = finite(l.dxy);
+          l.dz = track->dz(pv->position()); l.validDz = finite(l.dz);
           const auto ip = IPTools::absoluteImpactParameter3D(ttBuilder.build(track), *pv);
-          if (ip.first && ip.second.error() > 0.) l.sip3d = std::abs(ip.second.value() / ip.second.error());
+          if (ip.first && finite(ip.second.value()) && finite(ip.second.error()) && ip.second.error() > 0.) {
+            l.sip3d = std::abs(ip.second.value() / ip.second.error());
+            l.validSIP = finite(l.sip3d);
+          }
         }
         const auto iso = el.pfIsolationVariables();
-        l.isoRaw = (iso.sumChargedHadronPt + std::max(0., iso.sumNeutralHadronEt + iso.sumPhotonEt - 0.5 * iso.sumPUPt)) / std::max(l.bare.pt(), 1.e-6);
-        const edm::Ptr<pat::Electron> ptr(electrons, i);
-        l.mvaRaw = (*mvaRaw)[ptr];
-        l.mvaCategory = (*mvaCategory)[ptr];
-        if (l.mvaCategory >= 0 && l.mvaCategory < 6) l.mvaScore = std::tanh(l.mvaRaw);
-        l.passKinematic = (l.bare.pt() > 7. && std::abs(el.eta()) < 2.5);
-        l.passImpact = pv && std::abs(l.dxy) < 0.5 && std::abs(l.dz) < 1. && finite(l.sip3d) && l.sip3d < 4.;
-        l.passId = l.mvaCategory >= 0 && l.mvaCategory < 6 && l.mvaRaw > kMvaRawCuts[l.mvaCategory];
-        l.isoFsr = l.isoRaw;
-        l.passIsolation = true;  // The CJLST 2018 UL HZZ MVA includes isolation.
-        l.passFull = l.passKinematic && l.passImpact && l.passId;
+        l.isoCharged = iso.sumChargedHadronPt; l.isoNeutral = iso.sumNeutralHadronEt;
+        l.isoPhoton = iso.sumPhotonEt; l.isoPU = iso.sumPUPt;
+        l.validIsolation = finite(l.isoCharged) && finite(l.isoNeutral) && finite(l.isoPhoton) && finite(l.isoPU) && l.validP4 && l.bare.pt() > 0.;
+        if (l.validIsolation)
+          l.isoRaw = (l.isoCharged + std::max(0., l.isoNeutral + l.isoPhoton - 0.5 * l.isoPU)) / l.bare.pt();
+        if (electronMvaInputsValid) {
+          const edm::Ptr<pat::Electron> ptr(electrons, i);
+          l.mvaRaw = (*mvaRaw)[ptr];
+          l.mvaCategory = (*mvaCategory)[ptr];
+        }
+        l.validMVA = electronMvaInputsValid && l.mvaCategory >= 0 && l.mvaCategory < 6 && finite(l.mvaRaw) && finite(l.mvaEtaSC);
+        if (l.validMVA) l.mvaScore = std::tanh(l.mvaRaw);
+        l.passKinematic = l.validP4 && l.bare.pt() > 7. && std::abs(l.bare.eta()) < 2.5;
+        l.passImpact = l.validDxy && l.validDz && l.validSIP && std::abs(l.dxy) < 0.5 && std::abs(l.dz) < 1. && l.sip3d < 4.;
+        l.passId = l.validMVA && l.mvaRaw > kMvaRawCuts[l.mvaCategory];
+        l.passFSRAssociation = l.passKinematic && l.passImpact;
         leptons.push_back(l);
       }
     }
@@ -234,13 +270,23 @@ public:
       }
     }
     for (auto& l : leptons) {
-      if (l.fsrIndex >= 0) {
-        const auto& f = fsr[l.fsrIndex];
-        if (f.dr > 0.01 && f.dr < 0.3)
-          l.isoFsr = std::max(0., l.isoRaw - f.p4.pt() / std::max(l.bare.pt(), 1.e-6));
+      if (l.validIsolation) {
+        double fsrPtInCone = 0.;
+        for (const auto& f : fsr) {
+          if (!f.selected) continue;
+          const double dr = reco::deltaR(l.bare.eta(), l.bare.phi(), f.p4.eta(), f.p4.phi());
+          if (dr > 0.01 && dr < 0.3)
+            fsrPtInCone += f.p4.pt();
+        }
+        // CJLST subtracts all selected photons from pfRelIso03_all, then floors at zero.
+        l.isoFsr = std::max(0., l.isoRaw - fsrPtInCone / l.bare.pt());
       }
       if (l.sourceType == 0) {
         l.passIsolation = l.isoFsr < 0.35;
+        l.passFull = l.passKinematic && l.passImpact && l.passId && l.passIsolation;
+      } else {
+        // Isolation enters the Summer18UL HZZ MVA; no second cut is applied.
+        l.passIsolation = 1;  // The electron HZZ MVA is the isolation selection.
         l.passFull = l.passKinematic && l.passImpact && l.passId && l.passIsolation;
       }
     }
@@ -253,7 +299,7 @@ public:
         const auto& b = leptons[j];
         if (!b.passFull || a.pdgId != -b.pdgId) continue;
         const auto dressed = a.dressed + b.dressed;
-        if (dressed.mass() < 12. || dressed.mass() > 120.) continue;
+        if (dressed.mass() <= 12. || dressed.mass() >= 120.) continue;
         const bool swap = a.pdgId > 0;  // CJLST places the positive-charge daughter first.
         zs.push_back({swap ? static_cast<int>(j) : static_cast<int>(i),
                       swap ? static_cast<int>(i) : static_cast<int>(j),
@@ -269,15 +315,16 @@ public:
         int z1 = i, z2 = j;
         const double da = std::abs(za.dressed.mass() - kZMass);
         const double db = std::abs(zb.dressed.mass() - kZMass);
-        if (db < da || (db == da && std::tie(zb.l1, zb.l2) < std::tie(za.l1, za.l2))) std::swap(z1, z2);
+        // CJLST changes the enumerated order only when the second pair is closer.
+        if (db < da) std::swap(z1, z2);
         const auto& z1c = zs[z1]; const auto& z2c = zs[z2];
-        if (z1c.dressed.mass() <= 40. || z1c.dressed.mass() > 120.) continue;
+        if (z1c.dressed.mass() <= 40. || z1c.dressed.mass() >= 120.) continue;
 
         const std::array<int, 4> li{{z1c.l1, z1c.l2, z2c.l1, z2c.l2}};
         HCand h; h.z1 = z1; h.z2 = z2;
         h.bare = z1c.bare + z2c.bare; h.dressed = z1c.dressed + z2c.dressed;
         std::array<double, 4> pts{};
-        for (int k = 0; k < 4; ++k) pts[k] = leptons[li[k]].dressed.pt();
+        for (int k = 0; k < 4; ++k) pts[k] = leptons[li[k]].bare.pt();
         std::sort(pts.begin(), pts.end());
         h.passPt = pts[3] > 20. && pts[2] > 10.;
 
@@ -285,8 +332,8 @@ public:
         for (int a = 0; a < 4; ++a) {
           for (int b = a + 1; b < 4; ++b) {
             const auto& la = leptons[li[a]]; const auto& lb = leptons[li[b]];
-            if (reco::deltaR(la.dressed.eta(), la.dressed.phi(), lb.dressed.eta(), lb.dressed.phi()) <= 0.02) h.passDR = 0;
-            if (la.charge != lb.charge && (la.dressed + lb.dressed).mass() <= 4.) h.passQCD = 0;
+            if (reco::deltaR(la.bare.eta(), la.bare.phi(), lb.bare.eta(), lb.bare.phi()) <= 0.02) h.passDR = 0;
+            if (la.charge * lb.charge < 0 && (la.bare + lb.bare).mass() <= 4.) h.passQCD = 0;
           }
         }
 
@@ -314,7 +361,8 @@ public:
     putLeptonTable(event, leptons);
     putFsrTable(event, fsr);
     putZTable(event, zs);
-    putHiggsTables(event, hs, zs, best, electronInputs, muonInputs, photonInputs, pvValid,
+    putHiggsTables(event, hs, zs, best, electronInputs, electronRowAlignmentValid, electronMvaInputsValid,
+                   muonInputs, photonInputs, pvValid,
                    leptons.size(), fsr.size(), std::count_if(leptons.begin(), leptons.end(), [](const Lepton& x) { return x.passFull; }),
                    electrons.isValid() ? electrons->size() : 0,
                    muons.isValid() ? muons->size() : 0,
@@ -334,25 +382,36 @@ private:
   const double signalMassMin_, signalMassMax_;
   const RoccoR roccor_;
 
-  reco::Candidate::LorentzVector correctedMuonP4(const pat::Muon& mu, const edm::Event& event, std::size_t idx) const {
+  reco::Candidate::LorentzVector correctedMuonP4(const pat::Muon& mu,
+                                                  const edm::Event& event,
+                                                  std::size_t idx,
+                                                  double& correctionFactor,
+                                                  int& correctionValid) const {
     const double pt = mu.pt();
-    double factor = 1.;
-    if (!isMC_) {
-      factor = roccor_.kScaleDT(mu.charge(), pt, mu.eta(), mu.phi());
-    } else {
-      const auto gen = mu.genParticleRef();
-      if (gen.isNonnull() && gen.isAvailable() && std::abs(gen->pdgId()) == 13 && reco::deltaR(mu, *gen) < 0.1) {
-        factor = roccor_.kSpreadMC(mu.charge(), pt, mu.eta(), mu.phi(), gen->pt());
-      } else {
-        const int nLayers = mu.innerTrack().isNonnull() ? mu.innerTrack()->hitPattern().trackerLayersWithMeasurement() : 0;
-        std::uint64_t seed = event.id().event() ^ (static_cast<std::uint64_t>(event.id().run()) << 32) ^
-                             (static_cast<std::uint64_t>(event.luminosityBlock()) << 16) ^ idx;
-        seed ^= seed >> 30; seed *= 0xbf58476d1ce4e5b9ULL; seed ^= seed >> 27; seed *= 0x94d049bb133111ebULL; seed ^= seed >> 31;
-        const double u = (static_cast<double>(seed & 0xFFFFFFFFULL) + 0.5) / 4294967296.0;
-        factor = roccor_.kSmearMC(mu.charge(), pt, mu.eta(), mu.phi(), nLayers, u);
+    correctionFactor = 1.; correctionValid = 0;
+    const auto track = mu.track();
+    if (track.isNonnull()) {
+      const int nLayers = track->hitPattern().trackerLayersWithMeasurement();
+      if (isMC_ && nLayers > 5) {
+        const auto gen = mu.genParticle();
+        if (gen) {
+          correctionFactor = roccor_.kSpreadMC(mu.charge(), pt, mu.eta(), mu.phi(), gen->pt());
+        } else {
+          // A stable event/key seed makes the Rochester smearing reproducible across streams.
+          std::uint64_t seed = event.id().event() ^ (static_cast<std::uint64_t>(event.id().run()) << 32) ^
+                               (static_cast<std::uint64_t>(event.luminosityBlock()) << 16) ^ idx;
+          seed ^= seed >> 30; seed *= 0xbf58476d1ce4e5b9ULL; seed ^= seed >> 27; seed *= 0x94d049bb133111ebULL; seed ^= seed >> 31;
+          const double u = (static_cast<double>(seed & 0xFFFFFFFFULL) + 0.5) / 4294967296.0;
+          correctionFactor = roccor_.kSmearMC(mu.charge(), pt, mu.eta(), mu.phi(), nLayers, u);
+        }
+        correctionValid = finite(correctionFactor) && correctionFactor > 0.;
+      } else if (!isMC_ && nLayers > 5 && pt > 2. && std::abs(mu.eta()) < 2.4) {
+        correctionFactor = roccor_.kScaleDT(mu.charge(), pt, mu.eta(), mu.phi());
+        correctionValid = finite(correctionFactor) && correctionFactor > 0.;
       }
     }
-    const double px = mu.px() * factor, py = mu.py() * factor, pz = mu.pz() * factor;
+    if (!correctionValid) correctionFactor = 1.;
+    const double px = mu.px() * correctionFactor, py = mu.py() * correctionFactor, pz = mu.pz() * correctionFactor;
     const double mass = mu.mass();
     const double energy = std::sqrt(px * px + py * py + pz * pz + mass * mass);
     return reco::Candidate::LorentzVector(px, py, pz, energy);
@@ -362,7 +421,12 @@ private:
     if (!electrons) return false;
     for (const auto& el : *electrons) {
       for (const auto& cand : el.associatedPackedPFCandidates())
-        if (cand.isAvailable() && cand.id() == ref.id() && cand.key() == ref.key()) return true;
+        if (cand.isAvailable()) {
+          if (cand.id() != ref.id())
+            throw cms::Exception("Configuration")
+                << "Electron associatedPackedPFCandidates ProductID does not match packedPFCandidates";
+          if (cand.key() == ref.key()) return true;
+        }
     }
     return false;
   }
@@ -395,7 +459,7 @@ private:
       double closestDR = -1.;
       for (std::size_t il = 0; il < leptons.size(); ++il) {
         auto& l = leptons[il];
-        if (!l.passKinematic || !l.passImpact) continue;
+        if (!l.passFSRAssociation) continue;
         if ((l.sourceType == 0 && (l.bare.pt() < 5. || std::abs(l.bare.eta()) > 2.4)) ||
             (l.sourceType == 1 && (l.bare.pt() < 7. || std::abs(l.bare.eta()) > 2.5))) continue;
         const double dr = reco::deltaR(l.bare.eta(), l.bare.phi(), p.eta(), p.phi());
@@ -418,19 +482,26 @@ private:
       if (best < 0) { best = i; continue; }
       const auto& a = hs[i]; const auto& b = hs[best];
       const auto& az1 = zs[a.z1]; const auto& bz1 = zs[b.z1];
-      const double da = std::abs(az1.dressed.mass() - kZMass), db = std::abs(bz1.dressed.mass() - kZMass);
-      if (da < db) { best = i; continue; }
-      if (da > db) continue;
-      const bool sameZ1 = az1.l1 == bz1.l1 && az1.l2 == bz1.l2;
+      const double ma = az1.dressed.mass(), mb = bz1.dressed.mass();
+      const double da = std::abs(ma - kZMass), db = std::abs(mb - kZMass);
+      const auto sameZ1 = (az1.l1 == bz1.l1 && az1.l2 == bz1.l2);
       if (sameZ1) {
         const auto& az2 = zs[a.z2]; const auto& bz2 = zs[b.z2];
-        const double apt = leptons[az2.l1].dressed.pt() + leptons[az2.l2].dressed.pt();
-        const double bpt = leptons[bz2.l1].dressed.pt() + leptons[bz2.l2].dressed.pt();
+        // CJLST arbitration uses the corrected bare daughter pT sum for Z2.
+        const double apt = leptons[az2.l1].bare.pt() + leptons[az2.l2].bare.pt();
+        const double bpt = leptons[bz2.l1].bare.pt() + leptons[bz2.l2].bare.pt();
         if (apt > bpt) { best = i; continue; }
         if (apt < bpt) continue;
+      } else {
+        if (da < db) { best = i; continue; }
+        if (da > db) continue;
       }
       const auto key = [&](const HCand& h) {
-        std::array<int, 4> k{{zs[h.z1].l1, zs[h.z1].l2, zs[h.z2].l1, zs[h.z2].l2}};
+        std::array<std::pair<int, int>, 4> k{{
+            {leptons[zs[h.z1].l1].sourceType, leptons[zs[h.z1].l1].sourceIndex},
+            {leptons[zs[h.z1].l2].sourceType, leptons[zs[h.z1].l2].sourceIndex},
+            {leptons[zs[h.z2].l1].sourceType, leptons[zs[h.z2].l1].sourceIndex},
+            {leptons[zs[h.z2].l2].sourceType, leptons[zs[h.z2].l2].sourceIndex}}};
         std::sort(k.begin(), k.end()); return k;
       };
       if (key(a) < key(b)) best = i;
@@ -440,30 +511,63 @@ private:
 
   void putLeptonTable(edm::Event& event, const std::vector<Lepton>& l) const {
     auto t = std::make_unique<nanoaod::FlatTable>(l.size(), "CtxLepton", false, false);
-    std::vector<int> sourceType, sourceIdx, sourceProductId, pdgId, charge, passKinematic, passImpact, passId, passIsolation, passFull, category, fsrIdx;
-    std::vector<float> dxy, dz, sip, isoRaw, isoFsr, mvaRaw, mvaScore, rawPt;
+    std::vector<int> sourceType, sourceIdx, sourceProductId, sourceProcessIndex, sourceProductIndex, pdgId, charge;
+    std::vector<int> passKinematic, passImpact, passId, passIsolation, passFull, passFSR, category, fsrIdx;
+    std::vector<int> validP4Col, validDxy, validDz, validSIP, validIso, validMVA, correctionValid;
+    std::vector<int> isPF, isGlobal, isTracker, nStations, highPtId;
+    std::vector<float> dxy, dz, sip, isoRaw, isoFsr, isoCharged, isoNeutral, isoPhoton, isoPU, mvaRaw, mvaScore, rawPt, rawEta, mvaEtaSC, correctionFactor;
     std::vector<reco::Candidate::LorentzVector> bare, dressed;
     for (const auto& x : l) {
       sourceType.push_back(x.sourceType); sourceIdx.push_back(x.sourceIndex); sourceProductId.push_back(x.sourceProductId);
+      sourceProcessIndex.push_back(x.sourceProcessIndex); sourceProductIndex.push_back(x.sourceProductIndex);
       pdgId.push_back(x.pdgId); charge.push_back(x.charge); passKinematic.push_back(x.passKinematic); passImpact.push_back(x.passImpact);
-      passId.push_back(x.passId); passIsolation.push_back(x.passIsolation); passFull.push_back(x.passFull); category.push_back(x.mvaCategory);
-      fsrIdx.push_back(x.fsrIndex); dxy.push_back(x.dxy); dz.push_back(x.dz); sip.push_back(x.sip3d); isoRaw.push_back(x.isoRaw);
-      isoFsr.push_back(x.isoFsr); mvaRaw.push_back(x.mvaRaw); mvaScore.push_back(x.mvaScore); rawPt.push_back(x.rawPt);
+      passId.push_back(x.passId); passIsolation.push_back(x.passIsolation); passFull.push_back(x.passFull);
+      passFSR.push_back(x.passFSRAssociation); category.push_back(x.mvaCategory);
+      validP4Col.push_back(x.validP4); validDxy.push_back(x.validDxy); validDz.push_back(x.validDz); validSIP.push_back(x.validSIP);
+      validIso.push_back(x.validIsolation); validMVA.push_back(x.validMVA); correctionValid.push_back(x.correctionApplied);
+      isPF.push_back(x.isPFMuon); isGlobal.push_back(x.isGlobalMuon); isTracker.push_back(x.isTrackerMuon);
+      nStations.push_back(x.matchedStations); highPtId.push_back(x.highPtId);
+      fsrIdx.push_back(x.fsrIndex); dxy.push_back(x.dxy); dz.push_back(x.dz); sip.push_back(x.sip3d);
+      isoRaw.push_back(x.isoRaw); isoFsr.push_back(x.isoFsr); isoCharged.push_back(x.isoCharged); isoNeutral.push_back(x.isoNeutral);
+      isoPhoton.push_back(x.isoPhoton); isoPU.push_back(x.isoPU); mvaRaw.push_back(x.mvaRaw); mvaScore.push_back(x.mvaScore);
+      rawPt.push_back(x.rawPt); rawEta.push_back(x.rawEta); mvaEtaSC.push_back(x.mvaEtaSC); correctionFactor.push_back(x.muonCorrectionFactor);
       bare.push_back(x.bare); dressed.push_back(x.dressed);
     }
     t->addColumn<int>("sourceType", sourceType, "0=slimmedMuons, 1=slimmedElectrons");
     t->addColumn<int>("sourceIdx", sourceIdx, "Original key in the source lepton collection");
     t->addColumn<int>("sourceProductId", sourceProductId, "Original edm ProductID numeric value for same-event exact association");
+    t->addColumn<int>("sourceProcessIndex", sourceProcessIndex, "Original edm ProductID processIndex");
+    t->addColumn<int>("sourceProductIndex", sourceProductIndex, "Original edm ProductID productIndex");
     t->addColumn<int>("pdgId", pdgId, "PDG ID"); t->addColumn<int>("charge", charge, "Electric charge");
     t->addColumn<int>("passKinematic", passKinematic, "Pass baseline pt and eta"); t->addColumn<int>("passImpact", passImpact, "Pass dxy, dz, SIP3D");
     t->addColumn<int>("passId", passId, "Pass muon ID or 2018 UL HZZ electron MVA ID");
     t->addColumn<int>("passIsolation", passIsolation, "Pass isolation (electron HZZ MVA isolation is included in passId)");
     t->addColumn<int>("passFull", passFull, "Pass complete CJLST signal lepton selection");
+    t->addColumn<int>("passFSRAssociation", passFSR, "Pass relaxed lepton selection used to re-associate FSR");
+    t->addColumn<int>("validP4", validP4Col, "Bare momentum components are finite and have positive energy");
+    t->addColumn<int>("validDxy", validDxy, "dxy was calculated and is finite");
+    t->addColumn<int>("validDz", validDz, "dz was calculated and is finite");
+    t->addColumn<int>("validSIP3D", validSIP, "SIP3D was calculated with finite value and positive finite uncertainty");
+    t->addColumn<int>("validIsolation", validIso, "All PF isolation components are finite and pT is positive");
+    t->addColumn<int>("validMVA", validMVA, "Electron MVA category and response are available and finite");
+    t->addColumn<int>("momentumCorrectionValid", correctionValid, "Muon Rochester or electron calibration was applied with valid inputs");
+    t->addColumn<float>("momentumCorrectionFactor", correctionFactor, "Muon Rochester scale factor; 1 for electrons or unapplied corrections");
+    t->addColumn<int>("isPFMuon", isPF, "Input pat::Muon PF flag");
+    t->addColumn<int>("isGlobalMuon", isGlobal, "Input pat::Muon global flag");
+    t->addColumn<int>("isTrackerMuon", isTracker, "Input pat::Muon tracker flag");
+    t->addColumn<int>("matchedStations", nStations, "Input muon matched stations");
+    t->addColumn<int>("highPtId", highPtId, "Pass high-pT global or tracker ID above 200 GeV");
     t->addColumn<float>("rawPt", rawPt, "Source MiniAOD pt before momentum correction [GeV]");
+    t->addColumn<float>("rawEta", rawEta, "Source MiniAOD eta before momentum correction");
+    t->addColumn<float>("mvaEtaSC", mvaEtaSC, "Electron supercluster eta used for MVA category");
     t->addColumn<float>("dxy", dxy, "Signed dxy to first good PV [cm]"); t->addColumn<float>("dz", dz, "Signed dz to first good PV [cm]");
     t->addColumn<float>("sip3d", sip, "Absolute 3D impact parameter significance to first good PV");
     t->addColumn<float>("iso03", isoRaw, "PF relative isolation before FSR correction");
     t->addColumn<float>("iso03FsrCorr", isoFsr, "PF relative isolation after selected FSR subtraction");
+    t->addColumn<float>("isoCharged", isoCharged, "R=0.3 charged PF isolation component [GeV]");
+    t->addColumn<float>("isoNeutral", isoNeutral, "R=0.3 neutral hadron PF isolation component [GeV]");
+    t->addColumn<float>("isoPhoton", isoPhoton, "R=0.3 photon PF isolation component [GeV]");
+    t->addColumn<float>("isoPU", isoPU, "R=0.3 delta-beta pileup isolation component [GeV]");
     t->addColumn<int>("mvaCategory", category, "Official Summer18UL-ID-ISO category, -1 when unavailable");
     t->addColumn<float>("mvaRaw", mvaRaw, "Raw ElectronMVAEstimatorRun2Summer18ULIdIso response");
     t->addColumn<float>("mvaScore", mvaScore, "Normalized score tanh(mvaRaw), matching NanoAOD mvaHZZIso");
@@ -494,7 +598,8 @@ private:
   }
 
   void putHiggsTables(edm::Event& event, const std::vector<HCand>& h, const std::vector<ZCand>& z, int best,
-                      bool eleValid, bool muValid, bool fsrValid, bool pvValid,
+                      bool eleValid, bool electronRowsValid, bool electronMvaValid,
+                      bool muValid, bool fsrValid, bool pvValid,
                       std::size_t nLeptons, std::size_t nFSR, std::size_t nSelectedLeptons,
                       std::size_t nSourceElectrons, std::size_t nSourceMuons, std::size_t nPackedPF) const {
     auto t = std::make_unique<nanoaod::FlatTable>(h.size(), "CtxHiggs", false, false);
@@ -509,9 +614,9 @@ private:
       nSelected += x.selected;
     }
     t->addColumn<int>("z1Idx", z1, "CtxZ row closest to nominal Z mass"); t->addColumn<int>("z2Idx", z2, "CtxZ row");
-    t->addColumn<int>("passLeptonPt", passPt, "Leading dressed lepton pt>20 GeV and second>10 GeV");
-    t->addColumn<int>("passMinDeltaR", passDR, "All lepton pairs have dressed deltaR>0.02");
-    t->addColumn<int>("passOppositeChargeMass", passQCD, "All opposite-charge pairs have dressed mass>4 GeV");
+    t->addColumn<int>("passLeptonPt", passPt, "At least one bare lepton pT>20 GeV and a distinct lepton pT>10 GeV");
+    t->addColumn<int>("passMinDeltaR", passDR, "All lepton pairs have bare deltaR>0.02");
+    t->addColumn<int>("passOppositeChargeMass", passQCD, "All opposite-charge bare pair masses are >4 GeV");
     t->addColumn<int>("passSmartCut", passSmart, "Pass dressed alternative-pairing smart cut");
     t->addColumn<int>("isSelected", selected, "Passes HZZ four-lepton candidate selection; baseline mass remains a flag");
     t->addColumn<int>("passM4l70", pass70, "Dressed four-lepton mass is at least 70 GeV");
@@ -523,6 +628,8 @@ private:
 
     auto s = std::make_unique<nanoaod::FlatTable>(1, "CtxHiggsSummary", true, false);
     s->addColumn<int>("electronInputsValid", {eleValid}, "Source/corrected electrons and Summer18 UL MVA maps available");
+    s->addColumn<int>("electronCalibrationRowsValid", {electronRowsValid}, "Source and calibrated electron row counts agree");
+    s->addColumn<int>("electronMvaInputsValid", {electronMvaValid}, "Summer18 UL raw/category ValueMaps available");
     s->addColumn<int>("muonInputsValid", {muValid}, "slimmed muons available");
     s->addColumn<int>("fsrInputsValid", {fsrValid}, "packedPFCandidates available");
     s->addColumn<int>("primaryVertexValid", {pvValid}, "A nonfake first offlineSlimmedPrimaryVertex is available");
@@ -532,7 +639,7 @@ private:
     s->addColumn<int>("nSourceElectrons", {static_cast<int>(nSourceElectrons)}, "Original slimmedElectrons collection size");
     s->addColumn<int>("nSourceMuons", {static_cast<int>(nSourceMuons)}, "Original slimmedMuons collection size");
     s->addColumn<int>("nPackedPFCandidates", {static_cast<int>(nPackedPF)}, "Original packedPFCandidates collection size");
-    s->addColumn<int>("nZ", {static_cast<int>(z.size())}, "Number of accepted 12-120 GeV dressed OSSF pairs");
+    s->addColumn<int>("nZ", {static_cast<int>(z.size())}, "Number of accepted dressed OSSF pairs strictly between 12 and 120 GeV");
     s->addColumn<int>("nHiggsCandidates", {nSelected}, "Number of HZZ candidates passing candidate cuts");
     s->addColumn<int>("nHiggsPairings", {static_cast<int>(h.size())}, "Number of candidate pairings with Z1>=40 GeV before remaining cuts");
     s->addColumn<int>("bestHiggsIdx", {best}, "CtxHiggs row of best candidate; -1 if none");

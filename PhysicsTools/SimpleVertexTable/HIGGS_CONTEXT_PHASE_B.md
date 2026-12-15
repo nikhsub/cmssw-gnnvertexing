@@ -1,161 +1,160 @@
 # Reconstructed HZZ context (Phase B)
 
-This adds an independent reconstructed `H→ZZ*→4ℓ` context path for 2018 UL
-MiniAODv2. It writes context tables but never filters events. The graph, B0
-seeder, embeddings, seed ranking and fits, existing context tables, and truth
-labels remain on their existing path and retain their original input products.
+Phase B adds an independent reconstructed `H→ZZ*→4l` context path for 2018 UL
+MiniAODv2. It writes event-local tables and never filters events. The
+authoritative downstream config retains the existing graph cuts, B0 inference,
+embeddings, seed fits, IVF/SV tables, PF/PV context, MC/data switches and truth
+outputs. There is no jet or trigger selection, track association, four-lepton
+vertex fit, generator context, mass constraint, or D1 inference in this phase.
 
-## Electron identification and momentum corrections
+## Reconstruction and reference behavior
 
-The electron score is computed with the CMSSW 10_6_30
-`mvaElectronID_Summer18UL_ID_ISO_cff.py` estimator, six categories, and official
-weight files. The producer emits `...RawValues` and `...Values`; the latter is
-`2/(1+exp(-2*raw))-1 = tanh(raw)`. The implementation applies the official raw
-HZZ thresholds from the UL ID configuration:
+Electron momenta come from the CMSSW_10_6_30 2018 UL
+`calibratedPatElectrons` setup and `Run2018_29Sep2020_RunFineEtaR9Gain`
+payload. The calibrator iterates the source sequence and emits a corresponding
+row for each source electron; the producer requires equal source/calibrated
+collection sizes and keeps the original source key. The official
+`mvaElectronID_Summer18UL_ID_ISO_cff.py` estimator and weight files provide the
+HZZ MVA. Its raw and transformed values are both saved; transformed values are
+`tanh(raw)`. Categories use source electron pT and supercluster eta: pT `<10`
+or `>=10`, crossed with `|etaSC|<0.8`, `[0.8,1.479)`, and `>=1.479`. The raw
+HZZ thresholds are:
 
-| Category | Threshold on raw response | Equivalent normalized threshold |
-|---|---:|---:|
-| pt < 10, |etaSC| < 0.8 | 1.49603193295 | 0.9044286167 |
-| pt < 10, 0.8 ≤ |etaSC| < 1.479 | 1.52414154008 | 0.9094166886 |
-| pt < 10, |etaSC| ≥ 1.479 | 1.77694249574 | 0.9443653660 |
-| pt ≥ 10, |etaSC| < 0.8 | 0.199463934736 | 0.1968600840 |
-| pt ≥ 10, 0.8 ≤ |etaSC| < 1.479 | 0.076063564084 | 0.0759172100 |
-| pt ≥ 10, |etaSC| ≥ 1.479 | -0.572118857519 | -0.5169136775 |
+| Category | Raw response threshold |
+|---|---:|
+| pT<10, |etaSC|<0.8 | 1.49603193295 |
+| pT<10, 0.8<=|etaSC|<1.479 | 1.52414154008 |
+| pT<10, |etaSC|>=1.479 | 1.77694249574 |
+| pT>=10, |etaSC|<0.8 | 0.199463934736 |
+| pT>=10, 0.8<=|etaSC|<1.479 | 0.076063564084 |
+| pT>=10, |etaSC|>=1.479 | -0.572118857519 |
 
-These are not Fall17V2 working points. Raw response and category are stored in
-`CtxLepton`; `mvaScore` stores the normalized response. The category map is
-keyed to original `slimmedElectrons`.
+These are not Fall17V2 working points. The MVA estimator uses the official
+Summer18UL electron shower shape, track, conversion, PF isolation and rho
+inputs. The producer uses official raw/category maps keyed to
+`slimmedElectrons`. The calibration module requires MiniAOD reduced EB/EE
+rechits and the 2018 UL calibration payload. An invalid or missing MVA map is
+recorded, leaves electron rows without valid ID, and cannot produce selected
+electron candidates.
 
-Electron four-vectors use the 2018 UL `calibratedPatElectrons` configuration
-with correction file `Run2018_29Sep2020_RunFineEtaR9Gain`. Source and corrected
-electron row counts must agree; source index is preserved. Muons use the
-Rochester 2018 UL corrections. Data uses `kScaleDT`; simulation uses `kSpreadMC`
-when a matched generator muon reference is available and otherwise uses
-`kSmearMC` with an event/key-derived deterministic random value. The Rochester
-implementation and `RoccoR2018UL.txt` payload are from CJLST/ZZAnalysis commit
-`b63b938d03b8f2d36fe2712db8ff72bfa98f25c2`.
+Muons use the Rochester 2018 UL payload. As in CJLST, the Rochester correction
+requires `mu.track()` and more than five tracker layers. MC uses `kSpreadMC`
+when `mu.genParticle()` is nonnull, otherwise `kSmearMC`; data uses `kScaleDT`
+for pT>2 GeV and |eta|<2.4, with identity correction outside the correction
+domain. The MC smear uses an event/source-key derived deterministic random
+number. Nonfinite or nonpositive correction factors fall back to identity and
+are marked invalid. SIP3D uses the target release `TransientTrackBuilder` and
+`IPTools::absoluteImpactParameter3D`; dxy, dz and SIP3D validity are explicit,
+and invalid calculations cannot pass impact selection.
 
-The MVA implementation was checked against CMSSW `MVAValueMapProducer.h` and
-`mvaElectronID_Summer18UL_ID_ISO_cff.py` at the requested repository revision.
-The producer transforms the raw MVA with tanh. The 2018 UL calibration file and
-the corrected object producer are the NanoAOD 10_6 2018 UL setup.
+FSR reconstruction operates on `packedPFCandidates` and preserves original
+packed-candidate keys. Photon isolation and electron-footprint removal match
+CMSSW_10_6_30 `CommonTools/RecoUtils/plugins/LeptonFSRProducer.cc`: R=0.3,
+charged pions above 0.2 GeV outside the safe inner cone, neutral photons and
+hadron candidates above 0.5 GeV outside 0.01, and footprint matching by exact
+ProductID/key. A ProductID mismatch is an explicit configuration error. HZZ
+re-association uses relaxed, SIP-valid leptons, photon pT>=2 GeV, |eta|<=2.4,
+relative isolation<=1.8, `0.001<dR<0.5`, and `dR/pT²<0.012`; the minimum
+`dR/pT²` photon is selected for each relaxed lepton. The correction subtracts
+the scalar pT of every selected photon within `0.01<dR<0.3` from
+`pfRelIso03_all`, then floors the result at zero, matching the CJLST Run 2
+NanoAnalysis behavior. The selected photon four-vector is added to its linked
+lepton's corrected bare four-vector.
 
-The official six-category estimator uses the `ElectronMVAEstimatorRun2`
-variable definition and its Summer18UL weight ROOT files. Its required PAT
-electron information includes the supercluster and shower shapes, GSF and
-closest CTF track quantities, conversion variables, energy-over-momentum
-quantities, and PF photon/charged/neutral isolation. It also consumes
-`fixedGridRhoFastjetAll`. The independent configuration supplies
-`mvaEleID_Summer18UL_ID_ISO_producer_config` directly and requests only this
-estimator, so the unrelated default MVA configurations do not add runtime
-dependencies. The calibrated-electron module requires the MiniAOD
-`reducedEgamma:reducedEBRecHits` and `reducedEgamma:reducedEERecHits` products
-and the 2018 UL correction payload. Impact parameter significance requires the
-`TransientTrackBuilder` EventSetup record.
+Signal leptons use corrected bare momentum. Muons require pT>5 GeV, |eta|<2.4,
+|dxy|<0.5 cm, |dz|<1 cm, SIP3D<4, PF-muon or high-pT ID above 200 GeV, global
+or tracker ID with a matched station, and FSR-corrected R03 isolation<0.35.
+Electrons require pT>7 GeV, |eta|<2.5, the same impact cuts, and the official
+Summer18UL HZZ MVA working point; the MVA includes isolation, so there is no
+additional electron isolation cut.
 
-## FSR and candidate construction
+OSSF Z rows require dressed mass strictly between 12 and 120 GeV. Four-lepton
+candidates are retained after dressed Z1 mass strictly between 40 and 120 GeV.
+At least one corrected
+bare lepton must have pT>20 GeV and a distinct lepton pT>10 GeV. All bare
+lepton pairs must have dR>0.02, and every opposite-charge bare pair must have
+mass>4 GeV. The same-flavor smart cut uses dressed alternate pairings and
+rejects when the alternate Z candidate is closer to nominal mZ than the
+current Z1 and the alternate second mass is below 12 GeV. Z1 assignment uses
+dressed masses, preserving enumerated pair order on an exact distance tie, as
+in CJLST. Higgs reconstruction and the smart cut use dressed four-vectors.
 
-The producer uses MiniAOD `packedPFCandidates` directly so each accepted FSR
-photon retains its exact packed-candidate key. It implements the CMSSW
-`LeptonFSRProducer` isolation and electron-footprint behavior with HZZ
-re-association to relaxed leptons:
+Best candidate arbitration chooses the Z1 closest to 91.1876 GeV; candidates
+with the same Z1 choose the largest corrected bare Z2 daughter pT sum.
+Remaining ties use sorted `(sourceType,sourceIdx)` tuples. The 70 GeV
+four-lepton baseline and configurable inclusive signal window (default
+105–140 GeV) are flags, not filters. Events with no Higgs candidates remain
+in output.
 
-- photon `pt ≥ 2 GeV`, `|eta| ≤ 2.4`, relative PF isolation `≤ 1.8`;
-- packed-electron footprint veto by ProductID/key;
-- association to the closest eligible lepton with `0.001 < ΔR < 0.5` and
-  `ΔR/pt² < 0.012`;
-- select the lowest-`ΔR/pt²` photon per lepton; subtract `ptγ/ptℓ` from relative
-  isolation for `0.01 < ΔR < 0.3`, floored at zero; dress by four-vector sum.
+## Tables and missing values
 
-Muon selection follows the CJLST signal selection: corrected `pt > 5 GeV`,
-`|eta| < 2.4`, `|dxy| < 0.5 cm`, `|dz| < 1 cm`, `|SIP3D| < 4`, PF-muon or
-high-pt ID above 200 GeV, and global-muon or tracker-muon with a matched station.
-FSR-corrected relative isolation must be `< 0.35`. Electron selection uses
-corrected `pt > 7 GeV`, `|eta| < 2.5`, the same dxy/dz/SIP limits, and the
-Summer18 UL HZZ MVA ID, whose training includes isolation. Electron relative
-isolation is stored diagnostically but is not an additional CJLST HZZ cut.
+- `CtxLepton`: original lepton collection row, `sourceType` (0 muon, 1
+  electron), `sourceIdx`, ProductID numeric value plus `sourceProcessIndex` and
+  `sourceProductIndex`, corrected bare/dressed p4, ID/isolation/IP values and
+  diagnostic flags, FSR row index, MVA response/category and correction data.
+- `CtxFSRPhoton`: packed-candidate key, associated `CtxLepton` row and type,
+  isolation, dR, dR/pT², selected flag and p4.
+- `CtxZ`: OSSF `CtxLepton` row references and bare/dressed p4.
+- `CtxHiggs`: `CtxZ` references, bare/dressed p4, selection diagnostics,
+  70 GeV and signal-window flags, and best-candidate flag.
+- `CtxHiggsSummary`: always-present singleton with independent electron
+  calibration/MVA validity, muon/FSR/PV validity, input sizes, candidate
+  multiplicities, signal-window configuration and `bestHiggsIdx` (-1 if none).
 
-OSSF Z rows use dressed mass in the inclusive 12–120 GeV range. Four-lepton
-pairings require dressed `mZ1 > 40 GeV` and `mZ1 ≤ 120 GeV`, leading and
-subleading dressed lepton `pt > 20/10 GeV`, all pairwise `ΔR > 0.02`, and every
-opposite-charge pair mass `> 4 GeV`. Same-flavor channels apply the CJLST
-dressed alternate-pairing smart cut. Candidate rows failing these latter
-cuts are retained with cut flags. The `m4l ≥ 70 GeV` baseline and configurable
-inclusive signal window (default 105–140 GeV) are flags; neither rejects a row
-or event. Arbitration follows CJLST: Z1 closest to 91.1876 GeV, then largest
-Z2 daughter pt sum for a shared Z1. Exact ties use sorted source-lepton indices
-for deterministic results.
+Missing float values are `-9999`; unresolved indices/categories are `-1`; all
+flags are integer 0/1. Validity columns distinguish missing inputs from failed
+calculations and physics cuts. In particular, `passImpact` requires valid,
+finite dxy/dz and finite SIP3D calculated with a positive finite uncertainty.
+Electron rows are kept when source/calibrated row alignment exists even if the
+MVA maps are absent; `validMVA=0` then prevents electron ID. All references are
+event local; p4/mass use GeV, dxy/dz cm, and angles radians.
 
-## Tables and conventions
+## Local build and validation commands
 
-`CtxLepton` has one row for every input muon/electron when that input and the
-electron MVA maps are valid. `sourceType` is 0 for `slimmedMuons`, 1 for
-`slimmedElectrons`; `sourceIdx` is its original key and `sourceProductId` is
-the event ProductID value. The table stores raw `pt`, corrected bare and
-dressed four-vector components, dxy/dz/SIP3D, raw and FSR-corrected isolation,
-MVA score/category, selection flags and FSR row reference.
-
-`CtxFSRPhoton` stores the original packed-candidate key, linked lepton row,
-isolation, `ΔR`, `ΔR/pt²`, selected flag and photon four-vector. `CtxZ` stores
-the two lepton row references and bare/dressed four-vectors for every accepted
-OSSF pair. `CtxHiggs` stores the two `CtxZ` row references, bare/dressed
-four-vectors, selection cut flags, baseline/signal-window flags and best flag.
-`CtxHiggsSummary` is an additional always-present singleton table with source
-input validity, source collection sizes, candidate counts, signal-window
-configuration and `bestHiggsIdx` (`-1` when no candidate is selected).
-
-All references are event-local. Four-vector components and masses are in GeV;
-dxy/dz are in cm; angles are radians. Unavailable float values use `-9999`,
-unresolved indices/categories use `-1`, and booleans are integer 0/1 columns.
-Events with no Higgs candidate still have `CtxHiggsSummary` and empty candidate
-tables.
-
-## CMSSW build and local validation
-
-Run from the selected CMSSW_10_6_30 source area. The config retains the supplied
-validation process and its GlobalTag `106X_upgrade2018_realistic_v16_L1v1`.
-Supply a local HZZc or HZZb 4FS MiniAODSIM file using `inputFiles`; the checked-in
-config's default file is a different sample.
+Run in a CMSSW_10_6_30 area with this package checked out at `simplelabel`. The
+authoritative config defaults to the local file
+`HZZc_4FS_2018UL_MiniAODSIM.root` and enables Higgs context.
+`enableHiggsContext=False` disables only this independent path. Supply your
+local HZZc/HZZb 4FS MiniAODSIM paths for the requested validation:
 
 ```bash
 cd "$CMSSW_BASE/src"
 scram b -j 8
 
-cmsRun PhysicsTools/SimpleVertexTable/test/simplelabel_pair_vertex_fit_validate_cfg.py \
+cmsRun PhysicsTools/SimpleVertexTable/test/trackGNN_downstream_context_cfg.py \
   inputFiles=file:/path/to/HZZc_4FS_2018UL_MiniAODSIM.root \
-  maxEvents=100 outfile=hzzc_context.root
-python PhysicsTools/SimpleVertexTable/test/validate_higgs_context.py hzzc_context.root
+  isMC=True maxEvents=100 outfile=hzzc_downstream_context.root
+python PhysicsTools/SimpleVertexTable/test/validate_higgs_context.py hzzc_downstream_context.root
 
-cmsRun PhysicsTools/SimpleVertexTable/test/simplelabel_pair_vertex_fit_validate_cfg.py \
+cmsRun PhysicsTools/SimpleVertexTable/test/trackGNN_downstream_context_cfg.py \
   inputFiles=file:/path/to/HZZb_4FS_2018UL_MiniAODSIM.root \
-  maxEvents=100 outfile=hzzb_context.root
-python PhysicsTools/SimpleVertexTable/test/validate_higgs_context.py hzzb_context.root
+  isMC=True maxEvents=100 outfile=hzzb_downstream_context.root
+python PhysicsTools/SimpleVertexTable/test/validate_higgs_context.py hzzb_downstream_context.root
 ```
 
-The integrity validator checks source-index ranges, raw/normalized MVA
-consistency, FSR limits and packed indices, lepton/Z/Higgs four-vector closure,
-candidate counts, and best-candidate references. Compare the output with
-CJLST NanoAODv15 on the same events to validate physics selection and cutflow.
-The validator requires Python `uproot`, `awkward`, and `numpy`.
+The validator recalculates lepton ID/kinematics/IP selection, MVA categories
+and transforms, OSSF and distinct-constituent identity, mass/pt/dR/QCD/smart
+cuts, reciprocal FSR links, best-candidate arbitration, mass flags and
+four-vector closure. It requires Python `uproot`, `awkward`, and `numpy`.
 
-## Reference revisions
+## Reference revisions and runtime status
 
-- Phase A audited source: `simplelabel` commit
+- Phase A baseline: `simplelabel` commit
   `54ee7593bbde8c37bcfa934d9bc308ec85490708`.
-- CMSSW APIs and configuration: `CMSSW_10_6_30`, with validation GlobalTag
+- CMSSW APIs/configuration: `CMSSW_10_6_30`, GlobalTag
   `106X_upgrade2018_realistic_v16_L1v1`.
-- CJLST Run3 reference for the 2018 UL Rochester correction implementation
-  and payload: ZZAnalysis commit
+- CJLST Run 2 selection/FSR comparison: NanoHcRun2 commit
+  `b4b6fd6e1bee309c1f58ec6f3d8d1088e6224e69`, including `nanoZZ4lAnalysis.py`,
+  `tools.py`, `ZZFiller.py`, and `lepFiller.py`.
+- Rochester implementation/payload reference: ZZAnalysis commit
   `b63b938d03b8f2d36fe2712db8ff72bfa98f25c2`.
+- Target-release FSR reference: CMSSW_10_6_30
+  `CommonTools/RecoUtils/plugins/LeptonFSRProducer.cc`.
 
-## Runtime checks still required
-
-This environment does not provide `scram` or `cmsRun`, and no HZZc/HZZb 4FS
-MiniAOD files were mounted. The Python files passed `py_compile`; C++ compilation,
-product availability, calibration execution, FSR physics comparison, and HZZ
-cutflow were not run. Confirm on the target files that reduced ECAL rechits,
-electron associated packed-candidate references, muon gen references, and
-generator matching for Rochester are present and usable. In particular, check
-that the corrected PAT electron collection preserves one-to-one source order
-and that the reference-based Rochester MC match agrees with the production
-gen-muon matching convention before treating simulation output as validated.
+Static inspection confirmed these APIs/configurations and the validator/config
+syntax. This workspace does not have `scram`, `cmsRun`, uproot, awkward, or
+HZZc/HZZb input files. Therefore compilation, cmsRun product availability,
+physics cutflow, calibration and FSR comparison on events remain runtime checks
+for the target release environment. In particular, verify the reduced ECAL
+rechits, electron packed-candidate links and generator matching on the supplied
+HZZc/HZZb MiniAOD files.

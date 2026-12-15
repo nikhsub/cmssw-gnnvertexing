@@ -19,15 +19,17 @@ options.register("minNeutralPt", 0.1, VarParsing.multiplicity.singleton,
                  VarParsing.varType.float, "Minimum neutral PF candidate pT [GeV]")
 options.register("maxPFAbsEta", 3.0, VarParsing.multiplicity.singleton,
                  VarParsing.varType.float, "Maximum absolute PF candidate eta")
+options.register("enableHiggsContext", True, VarParsing.multiplicity.singleton,
+                 VarParsing.varType.bool, "Run the independent reconstructed HZZ context path")
+options.register("higgsSignalMassMin", 105.0, VarParsing.multiplicity.singleton,
+                 VarParsing.varType.float, "Inclusive lower edge of the Higgs signal window [GeV]")
+options.register("higgsSignalMassMax", 140.0, VarParsing.multiplicity.singleton,
+                 VarParsing.varType.float, "Inclusive upper edge of the Higgs signal window [GeV]")
 options.parseArguments()
 
-default_input = (
-    "root://cms-xrd-global.cern.ch//store/mc/RunIISummer20UL18MiniAODv2/"
-    "HPlusCharm_3FS_MuRFScaleDynX0p50_HToWWTo2L2Nu_M125_"
-    "TuneCP5_13TeV-amcatnlo-pythia8/MINIAODSIM/"
-    "106X_upgrade2018_realistic_v16_L1v1-v2/2810000/"
-    "22187118-BB4F-074E-B496-C14403E0BAED.root"
-)
+# Default validation input is the local HZZc 4FS MiniAODv2 sample. Override it
+# with inputFiles=... for HZZb or a remote file.
+default_input = "file:HZZc_4FS_2018UL_MiniAODSIM.root"
 input_files = options.inputFiles if options.inputFiles else [default_input]
 
 process = cms.Process("GNNCONTEXT")
@@ -86,6 +88,16 @@ process.trackGNNPFContext = trackGNNPFContext.clone(
     maxPFAbsEta=cms.double(options.maxPFAbsEta),
 )
 process.trackGNNVertexContext = trackGNNVertexContext.clone()
+
+# Reconstructed HZZ tables are optional and run on their own non-filtering path.
+if options.enableHiggsContext:
+    from PhysicsTools.SimpleVertexTable.higgs_context_cff import add_higgs_context
+    process = add_higgs_context(
+        process,
+        isMC=options.isMC,
+        signalMassMin=options.higgsSignalMassMin,
+        signalMassMax=options.higgsSignalMassMax,
+    )
 
 # This is the established slimmedSecondaryVertices table with the same 2-sigma
 # displacement selection and source-daughter mappings used by the earlier
@@ -147,6 +159,8 @@ output_commands = [
     "keep nanoaodFlatTable_trackGNNVertexContext_*_*",
     "keep nanoaodFlatTable_standardSVTable_*_*",
 ]
+if options.enableHiggsContext:
+    output_commands.append("keep nanoaodFlatTable_higgsContextProducer_*_*")
 if options.isMC:
     output_commands += [
         "keep nanoaodFlatTable_genVertexTable_*_*",
