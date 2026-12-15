@@ -21,11 +21,15 @@ options.register("maxPFAbsEta", 3.0, VarParsing.multiplicity.singleton,
                  VarParsing.varType.float, "Maximum absolute PF candidate eta")
 options.register("enableHiggsContext", True, VarParsing.multiplicity.singleton,
                  VarParsing.varType.bool, "Run the independent reconstructed HZZ context path")
+options.register("enableLeptonTrackLinks", True, VarParsing.multiplicity.singleton,
+                 VarParsing.varType.bool, "Write exact reconstructed lepton-to-track association rows")
 options.register("higgsSignalMassMin", 105.0, VarParsing.multiplicity.singleton,
                  VarParsing.varType.float, "Inclusive lower edge of the Higgs signal window [GeV]")
 options.register("higgsSignalMassMax", 140.0, VarParsing.multiplicity.singleton,
                  VarParsing.varType.float, "Inclusive upper edge of the Higgs signal window [GeV]")
 options.parseArguments()
+if options.enableLeptonTrackLinks and not options.enableHiggsContext:
+    raise ValueError("enableLeptonTrackLinks requires enableHiggsContext (CtxLepton)")
 
 # Default validation input is the local HZZc 4FS MiniAODv2 sample. Override it
 # with inputFiles=... for HZZb or a remote file.
@@ -54,6 +58,7 @@ from PhysicsTools.SimpleVertexTable.sv_reco_cff import (
     trackGNNSeedProducer,
     trackGNNPFContext,
     trackGNNVertexContext,
+    trackGNNLeptonTrackLink,
     svTable,
 )
 
@@ -88,6 +93,7 @@ process.trackGNNPFContext = trackGNNPFContext.clone(
     maxPFAbsEta=cms.double(options.maxPFAbsEta),
 )
 process.trackGNNVertexContext = trackGNNVertexContext.clone()
+process.trackGNNLeptonTrackLink = trackGNNLeptonTrackLink.clone()
 
 # Reconstructed HZZ tables are optional and run on their own non-filtering path.
 if options.enableHiggsContext:
@@ -148,6 +154,10 @@ if options.isMC:
 else:
     modules = modules * process.trackTable
 process.contextPath = cms.Path(modules)
+if options.enableLeptonTrackLinks:
+    # A separate path keeps the established graph/context path composition intact.
+    # Product dependencies order this after CtxLepton and CtxChargedPF producers.
+    process.leptonTrackLinkPath = cms.Path(process.trackGNNLeptonTrackLink)
 
 output_commands = [
     "drop *",
@@ -161,6 +171,8 @@ output_commands = [
 ]
 if options.enableHiggsContext:
     output_commands.append("keep nanoaodFlatTable_higgsContextProducer_*_*")
+if options.enableLeptonTrackLinks:
+    output_commands.append("keep nanoaodFlatTable_trackGNNLeptonTrackLink_*_*")
 if options.isMC:
     output_commands += [
         "keep nanoaodFlatTable_genVertexTable_*_*",
