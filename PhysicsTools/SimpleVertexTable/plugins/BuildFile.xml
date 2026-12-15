@@ -36,6 +36,7 @@
 <use name="DataFormats/METReco"/>
 <use name="DataFormats/Math"/>
 <use name="DataFormats/BTauReco"/>
+<use name="DataFormats/HepMCCandidate"/>
 <use name="SimDataFormats/GeneratorProducts"/>
 <use name="SimDataFormats/PileupSummaryInfo"/>
 <use name="CommonTools/UtilAlgos"/>
@@ -44,13 +45,13 @@
 <use name="TrackingTools/Records"/>
 <use name="TrackingTools/TransientTrack"/>
 <use name="TrackingTools/IPTools"/>
+<use name="boost"/>
 <use name="TrackingTools/PatternTools"/>
 <use name="GeneratorInterface/Pythia8Interface"/>
 <use name="GeneratorInterface/ExternalDecays"/>
 <use name="RecoBTag/ONNXRuntime"/>
 <use name="hepmc"/>
 <use name="pythia8"/>
-<use name="boost"/>
 <use name="correctionlib"/>
 <use name="PhysicsTools/ONNXRuntime"/>
   <!-- add any other dependencies here -->

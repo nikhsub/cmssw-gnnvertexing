@@ -117,6 +117,11 @@ process.gvMatchTable.sourceSecondaryVertices = cms.InputTag("slimmedSecondaryVer
 process.gvMatchTable.tracks = cms.InputTag("filteredTracks")
 process.gvMatchTable.dlenSigMin = cms.double(2.0)
 
+# Reconstructed HZZ context runs on an independent path. It neither filters
+# events nor participates in the graph, seeder, fit, or truth dependencies.
+from PhysicsTools.SimpleVertexTable.higgs_context_cff import add_higgs_context
+process = add_higgs_context(process, isMC=True)
+
 process.validationPath = cms.Path(
     process.customMergedGenParticles
     * process.unpackedTracksAndVertices
@@ -156,6 +161,9 @@ process.nanoOut = cms.OutputModule(
         "keep nanoaodFlatTable_standardSVTable_*_*",
         # GV-SV matches, matched SV constituents, and daughter-to-track matches.
         "keep nanoaodFlatTable_gvMatchTable_*_*",
+        # Independent reconstructed HZZ context, including the always-written
+        # event summary so zero-candidate and missing-input events are retained.
+        "keep nanoaodFlatTable_higgsContextProducer_*_*",
     ),
 )
 process.end = cms.EndPath(process.nanoOut)
