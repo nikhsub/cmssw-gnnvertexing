@@ -151,6 +151,12 @@ def main():
                         raise AssertionError(f"Invalid {value} marked valid in event {ev}, lepton {i}")
                     if not valid and x != MISSING:
                         raise AssertionError(f"Missing {value} lacks sentinel in event {ev}, lepton {i}")
+                if r["CtxLepton_validIsolation"][ev][i]:
+                    corrected_iso = r["CtxLepton_iso03FsrCorr"][ev][i]
+                    if not math.isfinite(corrected_iso) or corrected_iso < 0.:
+                        raise AssertionError(f"Invalid FSR-corrected isolation marked available in event {ev}, lepton {i}")
+                elif r["CtxLepton_iso03FsrCorr"][ev][i] != MISSING:
+                    raise AssertionError(f"Missing FSR-corrected isolation lacks sentinel in event {ev}, lepton {i}")
                 if r["CtxLepton_passImpact"][ev][i] and not all(r[f"CtxLepton_{x}"][ev][i] for x in ("validDxy", "validDz", "validSIP3D")):
                     raise AssertionError(f"Invalid impact parameter passed selection in event {ev}, lepton {i}")
                 kin = (pt(p4(r, "CtxLepton_bare", ev, i)) > (5 if typ == 0 else 7) and abs(eta(p4(r, "CtxLepton_bare", ev, i))) < (2.4 if typ == 0 else 2.5))
@@ -159,7 +165,9 @@ def main():
                     raise AssertionError(f"Lepton kinematic/impact decision mismatch in event {ev}, lepton {i}")
                 if typ == 0:
                     expected_id = (bool(r["CtxLepton_isPFMuon"][ev][i]) or bool(r["CtxLepton_highPtId"][ev][i])) and (bool(r["CtxLepton_isGlobalMuon"][ev][i]) or (bool(r["CtxLepton_isTrackerMuon"][ev][i]) and r["CtxLepton_matchedStations"][ev][i] > 0))
-                    expected_iso = r["CtxLepton_validIsolation"][ev][i] and r["CtxLepton_iso03FsrCorr"][ev][i] < .35
+                    corrected_iso = r["CtxLepton_iso03FsrCorr"][ev][i]
+                    expected_iso = (bool(r["CtxLepton_validIsolation"][ev][i]) and math.isfinite(corrected_iso)
+                                    and corrected_iso >= 0. and corrected_iso < .35)
                 else:
                     cat = r["CtxLepton_mvaCategory"][ev][i]
                     if r["CtxLepton_validMVA"][ev][i]:

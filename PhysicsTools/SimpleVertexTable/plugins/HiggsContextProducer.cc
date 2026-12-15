@@ -109,10 +109,9 @@ namespace {
     table.addColumn<float>(prefix + "Mass", mass, doc + " invariant mass [GeV]");
   }
 
-  bool finite(double x) { return std::isfinite(x); }
   bool validP4(const reco::Candidate::LorentzVector& p4) {
-    return finite(p4.px()) && finite(p4.py()) && finite(p4.pz()) && finite(p4.energy()) &&
-           finite(p4.mass()) && p4.energy() > 0.;
+    return std::isfinite(p4.px()) && std::isfinite(p4.py()) && std::isfinite(p4.pz()) && std::isfinite(p4.energy()) &&
+           std::isfinite(p4.mass()) && p4.energy() > 0.;
   }
 }
 
@@ -131,7 +130,7 @@ public:
         signalMassMin_(cfg.getParameter<double>("signalMassMin")),
         signalMassMax_(cfg.getParameter<double>("signalMassMax")),
         roccor_(cfg.getParameter<edm::FileInPath>("rochesterFile").fullPath()) {
-    if (!finite(signalMassMin_) || !finite(signalMassMax_) || signalMassMin_ > signalMassMax_)
+    if (!std::isfinite(signalMassMin_) || !std::isfinite(signalMassMax_) || signalMassMin_ > signalMassMax_)
       throw cms::Exception("Configuration") << "Higgs signal window must have finite, ordered inclusive bounds";
     produces<nanoaod::FlatTable>("CtxLepton");
     produces<nanoaod::FlatTable>("CtxFSRPhoton");
@@ -172,7 +171,7 @@ public:
     const bool muonInputs = muons.isValid();
     const bool photonInputs = packed.isValid();
     const bool pvValid = vertices.isValid() && !vertices->empty() && !vertices->front().isFake() &&
-                         finite(vertices->front().x()) && finite(vertices->front().y()) && finite(vertices->front().z());
+                         std::isfinite(vertices->front().x()) && std::isfinite(vertices->front().y()) && std::isfinite(vertices->front().z());
     const reco::Vertex* pv = pvValid ? &vertices->front() : nullptr;
     const auto& ttBuilder = setup.getData(ttBuilderToken_);
 
@@ -188,12 +187,12 @@ public:
         l.matchedStations = mu.numberOfMatchedStations();
         const auto* trk = mu.muonBestTrack().isNonnull() && mu.muonBestTrack().isAvailable() ? mu.muonBestTrack().get() : nullptr;
         if (trk && pv) {
-          l.dxy = trk->dxy(pv->position()); l.validDxy = finite(l.dxy);
-          l.dz = trk->dz(pv->position()); l.validDz = finite(l.dz);
+          l.dxy = trk->dxy(pv->position()); l.validDxy = std::isfinite(l.dxy);
+          l.dz = trk->dz(pv->position()); l.validDz = std::isfinite(l.dz);
           const auto ip = IPTools::absoluteImpactParameter3D(ttBuilder.build(mu.muonBestTrack()), *pv);
-          if (ip.first && finite(ip.second.value()) && finite(ip.second.error()) && ip.second.error() > 0.) {
+          if (ip.first && std::isfinite(ip.second.value()) && std::isfinite(ip.second.error()) && ip.second.error() > 0.) {
             l.sip3d = std::abs(ip.second.value() / ip.second.error());
-            l.validSIP = finite(l.sip3d);
+            l.validSIP = std::isfinite(l.sip3d);
           }
         }
         l.bare = correctedMuonP4(mu, event, i, l.muonCorrectionFactor, l.correctionApplied);
@@ -201,7 +200,7 @@ public:
         const auto iso = mu.pfIsolationR03();
         l.isoCharged = iso.sumChargedHadronPt; l.isoNeutral = iso.sumNeutralHadronEt;
         l.isoPhoton = iso.sumPhotonEt; l.isoPU = iso.sumPUPt;
-        l.validIsolation = finite(l.isoCharged) && finite(l.isoNeutral) && finite(l.isoPhoton) && finite(l.isoPU) && l.validP4 && l.bare.pt() > 0.;
+        l.validIsolation = std::isfinite(l.isoCharged) && std::isfinite(l.isoNeutral) && std::isfinite(l.isoPhoton) && std::isfinite(l.isoPU) && l.validP4 && l.bare.pt() > 0.;
         if (l.validIsolation)
           l.isoRaw = (l.isoCharged + std::max(0., l.isoNeutral + l.isoPhoton - 0.5 * l.isoPU)) / l.bare.pt();
         l.dressed = l.bare;
@@ -229,18 +228,18 @@ public:
         l.validP4 = validP4(l.bare); l.correctionApplied = l.validP4;
         const auto track = el.gsfTrack();
         if (track.isNonnull() && track.isAvailable() && pv) {
-          l.dxy = track->dxy(pv->position()); l.validDxy = finite(l.dxy);
-          l.dz = track->dz(pv->position()); l.validDz = finite(l.dz);
+          l.dxy = track->dxy(pv->position()); l.validDxy = std::isfinite(l.dxy);
+          l.dz = track->dz(pv->position()); l.validDz = std::isfinite(l.dz);
           const auto ip = IPTools::absoluteImpactParameter3D(ttBuilder.build(track), *pv);
-          if (ip.first && finite(ip.second.value()) && finite(ip.second.error()) && ip.second.error() > 0.) {
+          if (ip.first && std::isfinite(ip.second.value()) && std::isfinite(ip.second.error()) && ip.second.error() > 0.) {
             l.sip3d = std::abs(ip.second.value() / ip.second.error());
-            l.validSIP = finite(l.sip3d);
+            l.validSIP = std::isfinite(l.sip3d);
           }
         }
         const auto iso = el.pfIsolationVariables();
         l.isoCharged = iso.sumChargedHadronPt; l.isoNeutral = iso.sumNeutralHadronEt;
         l.isoPhoton = iso.sumPhotonEt; l.isoPU = iso.sumPUPt;
-        l.validIsolation = finite(l.isoCharged) && finite(l.isoNeutral) && finite(l.isoPhoton) && finite(l.isoPU) && l.validP4 && l.bare.pt() > 0.;
+        l.validIsolation = std::isfinite(l.isoCharged) && std::isfinite(l.isoNeutral) && std::isfinite(l.isoPhoton) && std::isfinite(l.isoPU) && l.validP4 && l.bare.pt() > 0.;
         if (l.validIsolation)
           l.isoRaw = (l.isoCharged + std::max(0., l.isoNeutral + l.isoPhoton - 0.5 * l.isoPU)) / l.bare.pt();
         if (electronMvaInputsValid) {
@@ -248,7 +247,7 @@ public:
           l.mvaRaw = (*mvaRaw)[ptr];
           l.mvaCategory = (*mvaCategory)[ptr];
         }
-        l.validMVA = electronMvaInputsValid && l.mvaCategory >= 0 && l.mvaCategory < 6 && finite(l.mvaRaw) && finite(l.mvaEtaSC);
+        l.validMVA = electronMvaInputsValid && l.mvaCategory >= 0 && l.mvaCategory < 6 && std::isfinite(l.mvaRaw) && std::isfinite(l.mvaEtaSC);
         if (l.validMVA) l.mvaScore = std::tanh(l.mvaRaw);
         l.passKinematic = l.validP4 && l.bare.pt() > 7. && std::abs(l.bare.eta()) < 2.5;
         l.passImpact = l.validDxy && l.validDz && l.validSIP && std::abs(l.dxy) < 0.5 && std::abs(l.dz) < 1. && l.sip3d < 4.;
@@ -278,11 +277,11 @@ public:
           if (dr > 0.01 && dr < 0.3)
             fsrPtInCone += f.p4.pt();
         }
-        // CJLST subtracts all selected photons from pfRelIso03_all, then floors at zero.
+        // Subtract all selected photons from pfRelIso03_all, then floor at zero.
         l.isoFsr = std::max(0., l.isoRaw - fsrPtInCone / l.bare.pt());
       }
       if (l.sourceType == 0) {
-        l.passIsolation = l.isoFsr < 0.35;
+        l.passIsolation = l.validIsolation && std::isfinite(l.isoFsr) && l.isoFsr >= 0. && l.isoFsr < 0.35;
         l.passFull = l.passKinematic && l.passImpact && l.passId && l.passIsolation;
       } else {
         // Isolation enters the Summer18UL HZZ MVA; no second cut is applied.
@@ -404,10 +403,10 @@ private:
           const double u = (static_cast<double>(seed & 0xFFFFFFFFULL) + 0.5) / 4294967296.0;
           correctionFactor = roccor_.kSmearMC(mu.charge(), pt, mu.eta(), mu.phi(), nLayers, u);
         }
-        correctionValid = finite(correctionFactor) && correctionFactor > 0.;
+        correctionValid = std::isfinite(correctionFactor) && correctionFactor > 0.;
       } else if (!isMC_ && nLayers > 5 && pt > 2. && std::abs(mu.eta()) < 2.4) {
         correctionFactor = roccor_.kScaleDT(mu.charge(), pt, mu.eta(), mu.phi());
-        correctionValid = finite(correctionFactor) && correctionFactor > 0.;
+        correctionValid = std::isfinite(correctionFactor) && correctionFactor > 0.;
       }
     }
     if (!correctionValid) correctionFactor = 1.;

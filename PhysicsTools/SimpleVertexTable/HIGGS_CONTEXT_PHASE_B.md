@@ -48,18 +48,34 @@ are marked invalid. SIP3D uses the target release `TransientTrackBuilder` and
 and invalid calculations cannot pass impact selection.
 
 FSR reconstruction operates on `packedPFCandidates` and preserves original
-packed-candidate keys. Photon isolation and electron-footprint removal match
-CMSSW_10_6_30 `CommonTools/RecoUtils/plugins/LeptonFSRProducer.cc`: R=0.3,
-charged pions above 0.2 GeV outside the safe inner cone, neutral photons and
-hadron candidates above 0.5 GeV outside 0.01, and footprint matching by exact
-ProductID/key. A ProductID mismatch is an explicit configuration error. HZZ
-re-association uses relaxed, SIP-valid leptons, photon pT>=2 GeV, |eta|<=2.4,
-relative isolation<=1.8, `0.001<dR<0.5`, and `dR/pT²<0.012`; the minimum
-`dR/pT²` photon is selected for each relaxed lepton. The correction subtracts
-the scalar pT of every selected photon within `0.01<dR<0.3` from
-`pfRelIso03_all`, then floors the result at zero, matching the CJLST Run 2
-NanoAnalysis behavior. The selected photon four-vector is added to its linked
+packed-candidate keys. The target-release reference is
+`MuonAnalysis/MuonAssociators/plugins/MuonFSRProducer.cc` at the
+`CMSSW_10_6_30` tag, commit `c04fa510bb587b8ee3fa171888468f80de714fa8`. Its
+photon-isolation calculation uses R=0.3, charged pions above 0.2 GeV outside
+the safe inner cone, neutral photons/hadrons above 0.5 GeV outside 0.01, and
+electron footprint matching by packed-candidate ProductID/key. The helper is
+muon-only and has its own configurable association defaults; this producer
+reuses the packed-candidate isolation and footprint rules while applying the
+CJLST HZZ relaxed-lepton re-association to both muons and electrons. A
+ProductID mismatch is an explicit configuration error.
+
+HZZ re-association uses relaxed, SIP-valid leptons, photon pT>=2 GeV,
+|eta|<=2.4, relative isolation<=1.8, `0.001<dR<0.5`, and `dR/pT²<0.012`; the
+minimum `dR/pT²` photon is selected for each relaxed lepton. The corrected
+relative isolation subtracts the scalar pT sum of every selected photon
+within `0.01<dR<0.3` from `pfRelIso03_all`, then floors at zero, before applying
+the muon isolation cut. The selected photon four-vector is added to its linked
 lepton's corrected bare four-vector.
+
+This all-photon sum is a documented deviation from pinned CJLST
+`NanoAnalysis/python/lepFiller.py` at ZZAnalysis commit
+`b63b938d03b8f2d36fe2712db8ff72bfa98f25c2`. That function loops over selected
+photons but recomputes `max(0, originalIso - photonPt/leptonPt)` on each match,
+overwriting the prior result; consequently only the last matching photon in
+the loop contributes. Here all matching selected photons are accumulated,
+consistent with the all-selected-photon requirement. The later
+`CommonTools/RecoUtils/plugins/LeptonFSRProducer.cc` helper is not present at
+the CMSSW_10_6_30 tag and is not treated as the target-release reference.
 
 Signal leptons use corrected bare momentum. Muons require pT>5 GeV, |eta|<2.4,
 |dxy|<0.5 cm, |dz|<1 cm, SIP3D<4, PF-muon or high-pT ID above 200 GeV, global
@@ -143,13 +159,18 @@ four-vector closure. It requires Python `uproot`, `awkward`, and `numpy`.
   `54ee7593bbde8c37bcfa934d9bc308ec85490708`.
 - CMSSW APIs/configuration: `CMSSW_10_6_30`, GlobalTag
   `106X_upgrade2018_realistic_v16_L1v1`.
-- CJLST Run 2 selection/FSR comparison: NanoHcRun2 commit
+- CJLST Run 2 selection reference: NanoHcRun2 commit
   `b4b6fd6e1bee309c1f58ec6f3d8d1088e6224e69`, including `nanoZZ4lAnalysis.py`,
-  `tools.py`, `ZZFiller.py`, and `lepFiller.py`.
+  `tools.py`, and `ZZFiller.py`.
+- CJLST FSR isolation reference: ZZAnalysis commit
+  `b63b938d03b8f2d36fe2712db8ff72bfa98f25c2`,
+  `NanoAnalysis/python/lepFiller.py`.
 - Rochester implementation/payload reference: ZZAnalysis commit
   `b63b938d03b8f2d36fe2712db8ff72bfa98f25c2`.
-- Target-release FSR reference: CMSSW_10_6_30
-  `CommonTools/RecoUtils/plugins/LeptonFSRProducer.cc`.
+- Target-release FSR reference: CMSSW tag
+  `CMSSW_10_6_30` (`c04fa510bb587b8ee3fa171888468f80de714fa8`),
+  `MuonAnalysis/MuonAssociators/plugins/MuonFSRProducer.cc`. The post-release
+  `CommonTools/RecoUtils/plugins/LeptonFSRProducer.cc` is absent from that tag.
 
 Static inspection confirmed these APIs/configurations and the validator/config
 syntax. This workspace does not have `scram`, `cmsRun`, uproot, awkward, or
