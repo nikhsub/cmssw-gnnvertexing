@@ -26,7 +26,10 @@ The table follows these event-local references, without kinematic promotion:
    Other footprint refs remain rows with `candidateRole=1`; they are never
    treated as the electron's track. If more than one supported lepton-like
    candidate ref exists, all such rows are flagged ambiguous. This PF-candidate
-   role test is a reference-based identification, not a track-ref comparison.
+   role test is a reference-based PF-candidate classification, not a track-ref
+   comparison. An exact PF-reference association does **not** establish
+   identity with the original electron GSF track; this producer does not
+   compare against `pat::Electron::gsfTrack()`.
 4. `packedTrackIndex` or `lostTrackIndex` maps the original packed candidate to
    `unpackedTracksAndVertices`. `filteredTracks:filteredIndex` maps the
    unpacked `TrackRef` to the graph collection. Both mappings are exact
@@ -36,13 +39,17 @@ The table follows these event-local references, without kinematic promotion:
 5. `CtxChargedPF` is joined by its exact `(sourceCollectionId, sourceIdx)` key;
    its row retains the same unpacked and filtered indices for cross-checking.
 
-For supported packed/lost candidate keys, `exactMatchValid` means the source
-ProductID/key is recognized and the candidate is identified as the charged
-lepton PF candidate. It does not mean that the track survived unpacking or
-graph filtering; consult `trackMappingValid`, `filteredMappingValid`, and
-`missingLinkStatus` separately. Electron footprint rows do not get
-`exactMatchValid`. The diagnostic `deltaR` and `relativePtDifference` never
-establish a link. No approximate fallback is emitted.
+`sourceReferenceValid` describes only whether the candidate ProductID/key
+resolves to the packed or lost-track input. It stays valid when a later map is
+missing or contains an invalid index. For supported packed/lost candidate
+keys, `exactMatchValid` means that valid source reference is classified as the
+charged lepton PF candidate. It does not mean that the track survived
+unpacking or graph filtering; consult `trackMappingValid`,
+`filteredMappingValid`, and `missingLinkStatus` separately. Ambiguity counts
+only distinct supported, valid lepton-candidate references; unsupported or
+invalid references are not marked ambiguous. Electron footprint rows do not
+get `exactMatchValid`. The diagnostic `deltaR` and `relativePtDifference`
+never establish a link. No approximate fallback is emitted.
 
 ## Table schema
 
@@ -57,16 +64,17 @@ written (`associationMethod=0`, `candidateRole=3`).
 | `sourceCollectionId` | 0 packed PF, 1 lost tracks, 2 another product, -1 no ref |
 | `sourceProcessIndex`, `sourceProductIndex`, `sourceIdx` | Original candidate ProductID components and key; key is -1 when absent |
 | `unpackedTrackIdx`, `filteredTrackIdx` | Indices in `unpackedTracksAndVertices` and filtered graph collection; -1 if unavailable |
+| `nLeptonsOnFilteredTrack` | Number of distinct exact-matched `CtxLepton` rows on this graph track; greater than 1 diagnoses a collision, while all rows remain present |
 | `chargedPFIdx` | Row in `CtxChargedPF`; -1 when no corresponding charged context row exists |
 | `associationMethod` | 0 none, 1 PAT `sourceCandidatePtr`, 2 electron packed PF lepton candidate, 3 electron footprint candidate |
 | `candidateRole` | 0 charged lepton PF candidate, 1 other electron footprint, 2 other PAT source, 3 placeholder |
 | `sourceReferenceValid` | ProductID/key resolves to an in-range packed/lost candidate |
 | `exactMatchValid` | Supported reference and lepton PF candidate role; independent of track filtering |
-| `isAmbiguous` | More than one supported lepton PF candidate ref for this lepton |
+| `isAmbiguous` | More than one supported, valid lepton PF candidate ref for this lepton; only those valid rows are flagged |
 | `trackMappingValid` | Source ValueMap resolves to an in-range unpacked track |
 | `filteredMappingValid` | Filtered-index ValueMap was read; this remains true for a valid `-1` filtered-out value |
 | `chargedPFMappingValid` | `chargedPFIdx` resolves by exact source key |
-| `missingLinkStatus` | 0 graph track, 1 filtered out, 2 no unpacked track, 3 no candidate ref, 4 mapping unavailable, 5 invalid mapping, 6 footprint-only, 7 unsupported product |
+| `missingLinkStatus` | 0 graph track, 1 valid filtered-map value -1, 2 no unpacked track, 3 no candidate ref, 4 required map unavailable, 5 invalid map value/index, 6 footprint-only, 7 unsupported product |
 | `candidatePdgId`, `candidateCharge`, `candidatePt`, `candidateEta`, `candidatePhi` | Source candidate values; identity/charge use 0 when unavailable, kinematics use -9999 |
 | `deltaR`, `relativePtDifference` | Diagnostics only; -9999 if unavailable |
 
@@ -81,6 +89,10 @@ lepton is reached through `ctxLeptonIdx`; selected leptons are
 `CtxLepton.passFull`; best-Higgs constituent leptons are reached through
 `CtxHiggs.isBest -> z1Idx/z2Idx -> CtxZ.lepton1Idx/lepton2Idx`. Their graph
 track rows are then obtained through valid `filteredTrackIdx` links.
+If different lepton rows reach the same filtered graph row,
+`nLeptonsOnFilteredTrack` reports the number of distinct lepton rows on every
+exact mapped link. The association rows are retained; the diagnostic does not
+choose a winner or alter graph tracks.
 
 ## Validation
 
@@ -100,8 +112,9 @@ python3 PhysicsTools/SimpleVertexTable/test/validate_lepton_track_links.py phase
 Repeat with `inputFiles=file:/path/to/HZZb_4FS_2018UL_MiniAODSIM.root` and a
 different `outfile`. The validator checks row coverage, exact-match semantics,
 one-to-many ambiguity flags, source identity consistency with `CtxChargedPF`,
-unpacked and filtered track index ranges, filtered-out versus missing-track
-status, and traversal from best-Higgs rows to selected lepton links.
+unpacked and filtered track index ranges, statuses 1/4/5 for unpacked tracks
+without a usable filtered index, footprint-only PF context joins, collision
+multiplicity, and traversal from best-Higgs rows to selected lepton links.
 
 The source-level contract is based on the CMSSW PAT `sourceCandidatePtr` and
 electron `associatedPackedPFCandidates()` APIs, plus the package's existing

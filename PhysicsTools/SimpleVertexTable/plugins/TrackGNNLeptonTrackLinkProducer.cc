@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 #include <tuple>
 #include <vector>
 
@@ -198,7 +199,7 @@ private:
         throw cms::Exception("InvalidLeptonSource") << "CtxLepton row does not point to its original PAT lepton";
 
       std::map<CandidateIdentity, CandidateLink> links;
-      const auto addPtr = [&](const edm::CandidatePtr& ptr, int method) {
+      const auto addPtr = [&](const reco::CandidatePtr& ptr, int method) {
         if (ptr.isNull()) return;
         CandidateLink link;
         link.processIndex = ptr.id().processIndex();
@@ -300,12 +301,14 @@ private:
                 missingStatus = kMapUnavailable;
               } else {
                 unpackedIdx = (*sourceMap)[sourceRef];
-                if (unpackedIdx < 0) {
+                if (unpackedIdx == -1) {
                   missingStatus = kNoUnpacked;
+                } else if (unpackedIdx < -1) {
+                  unpackedIdx = -1;
+                  missingStatus = kInvalidMapping;
                 } else if (static_cast<size_t>(unpackedIdx) >= unpackedTracks->size()) {
                   unpackedIdx = -1;
                   missingStatus = kInvalidMapping;
-                  sourceRefValid = 0;
                 } else {
                   trackMappingValid = 1;
                   const reco::TrackRef unpackedRef(unpackedTracks, static_cast<unsigned int>(unpackedIdx));
@@ -314,9 +317,9 @@ private:
                   } else {
                     filteredMappingValid = 1;
                     filteredIdx = (*filteredTrackIndex)[unpackedRef];
-                    if (filteredIdx < 0) {
+                    if (filteredIdx == -1) {
                       missingStatus = kFilteredOut;
-                    } else if (static_cast<size_t>(filteredIdx) >= filteredTracks->size()) {
+                    } else if (filteredIdx < -1 || static_cast<size_t>(filteredIdx) >= filteredTracks->size()) {
                       filteredIdx = -1;
                       missingStatus = kInvalidMapping;
                       filteredMappingValid = 0;
@@ -352,7 +355,7 @@ private:
         unpackedIdxOut.push_back(unpackedIdx); filteredIdxOut.push_back(filteredIdx); chargedPFIdxOut.push_back(chargedPFIdx);
         methodOut.push_back(link.method); roleOut.push_back(link.role);
         sourceRefValidOut.push_back(sourceRefValid); exactMatchValidOut.push_back(exactMatch ? 1 : 0);
-        ambiguousOut.push_back(ambiguous && link.role == kLeptonCandidate ? 1 : 0);
+        ambiguousOut.push_back(ambiguous && exactMatch ? 1 : 0);
         trackMappingValidOut.push_back(trackMappingValid); filteredMappingValidOut.push_back(filteredMappingValid);
         chargedPFMappingValidOut.push_back(chargedPFMappingValid); missingStatusOut.push_back(missingStatus);
         candidatePdgIdOut.push_back(link.hasCandidate ? link.pdgId : 0);
@@ -365,6 +368,21 @@ private:
       }
     }
 
+    // Keep every lepton-link row. Diagnose shared graph rows by counting
+    // distinct exact-matched CtxLepton rows, so duplicate candidate refs from
+    // one lepton do not look like a cross-lepton collision.
+    std::map<int, std::set<int>> leptonsByFilteredTrack;
+    for (size_t row = 0; row < filteredIdxOut.size(); ++row) {
+      if (exactMatchValidOut[row] && filteredIdxOut[row] >= 0)
+        leptonsByFilteredTrack[filteredIdxOut[row]].insert(leptonIdxOut[row]);
+    }
+    std::vector<int> filteredTrackLeptonMultiplicityOut(filteredIdxOut.size(), 0);
+    for (size_t row = 0; row < filteredIdxOut.size(); ++row) {
+      if (!exactMatchValidOut[row] || filteredIdxOut[row] < 0) continue;
+      filteredTrackLeptonMultiplicityOut[row] =
+          static_cast<int>(leptonsByFilteredTrack[filteredIdxOut[row]].size());
+    }
+
     auto table = std::make_unique<nanoaod::FlatTable>(leptonIdxOut.size(), "CtxLeptonTrackLink", false);
 #define ADD_LINK(TYPE, NAME, DATA, DOC) table->addColumn<TYPE>(NAME, DATA, DOC)
     ADD_LINK(int, "ctxLeptonIdx", leptonIdxOut, "row index in CtxLepton");
@@ -373,7 +391,8 @@ private:
     ADD_LINK(int, "sourceProductIndex", sourceProductIndexOut, "productIndex of original candidate ProductID");
     ADD_LINK(int, "sourceIdx", sourceIdxOut, "key in original candidate collection; -1 when absent");
     ADD_LINK(int, "unpackedTrackIdx", unpackedIdxOut, "index in unpackedTracksAndVertices; -1 when not mapped");
-    ADD_LINK(int, "filteredTrackIdx", filteredIdxOut, "index in filteredTracks/trackTable; -1 when absent or filtered out");
+    ADD_LINK(int, "filteredTrackIdx", filteredIdxOut, "index in filteredTracks/NanoAOD track table; -1 when absent or filtered out");
+    ADD_LINK(int, "nLeptonsOnFilteredTrack", filteredTrackLeptonMultiplicityOut, "number of distinct exact-matched CtxLepton rows on this filtered track; values >1 diagnose collisions");
     ADD_LINK(int, "chargedPFIdx", chargedPFIdxOut, "row in CtxChargedPF; -1 if candidate is outside that context table");
     ADD_LINK(int, "associationMethod", methodOut, "0=none, 1=PAT sourceCandidatePtr, 2=electron PF lepton candidate, 3=electron footprint candidate");
     ADD_LINK(int, "candidateRole", roleOut, "0=lepton PF track candidate, 1=other electron footprint, 2=other PAT source candidate, 3=no candidate row");
