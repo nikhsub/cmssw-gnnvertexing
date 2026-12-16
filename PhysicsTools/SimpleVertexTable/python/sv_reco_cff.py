@@ -50,6 +50,13 @@ trackGNNSeederInference = cms.EDProducer("TrackGNNSeederInferenceProducer",
     trackPairSrc = cms.InputTag("trackPairFeatures", "trackPair"),
     model_path = cms.FileInPath("PhysicsTools/data/trackGNN_seeder_innorm_2311.onnx"),
     saveEmbeddings = cms.bool(False),
+    outputPrefix = cms.string("Seeder"),
+    edgeColumnPrefix = cms.string("seeder"),
+)
+trackGNND1SeedScore = cms.EDProducer("TrackGNND1SeedScoreProducer",
+    trackPairSrc = cms.InputTag("trackPairFeatures", "trackPair"),
+    d1PredictionSrc = cms.InputTag("trackGNNSeederInferenceD1", "trackPair"),
+    seedSrc = cms.InputTag("trackGNNSeedProducer", "Seed"),
 )
 trackGNNSeedProducer = cms.EDProducer("TrackGNNSeedProducer",
     tracks = cms.InputTag("filteredTracks"),

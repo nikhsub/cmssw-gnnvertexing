@@ -13,6 +13,10 @@ options.register("maxSeeds", 128, VarParsing.multiplicity.singleton,
                  VarParsing.varType.int, "Maximum number of selected physical pairs fitted per event")
 options.register("saveEmbeddings", True, VarParsing.multiplicity.singleton,
                  VarParsing.varType.bool, "Write the 128D GNN track embedding table")
+options.register("enableD1Inference", False, VarParsing.multiplicity.singleton,
+                 VarParsing.varType.bool, "Run the opt-in prompt-D ONNX model alongside frozen B0")
+options.register("saveD1Embeddings", False, VarParsing.multiplicity.singleton,
+                 VarParsing.varType.bool, "Write the independent 128D prompt-D D1 embedding table")
 options.register("minChargedPt", 0.1, VarParsing.multiplicity.singleton,
                  VarParsing.varType.float, "Minimum charged PF candidate pT [GeV]")
 options.register("minNeutralPt", 0.1, VarParsing.multiplicity.singleton,
@@ -65,6 +69,7 @@ from PhysicsTools.SimpleVertexTable.sv_reco_cff import (
     custom_sv_tracks_training,
     trackPairFeatures,
     trackGNNSeederInference,
+    trackGNND1SeedScore,
     trackGNNSeedProducer,
     trackGNNPFContext,
     trackGNNVertexContext,
@@ -98,6 +103,16 @@ process.trackPairFeatures = trackPairFeatures.clone(
 process.trackGNNSeederInference = trackGNNSeederInference.clone(
     saveEmbeddings=cms.bool(options.saveEmbeddings),
 )
+if options.enableD1Inference:
+    # Instantiate the FileInPath only when D1 is enabled. B0-only jobs do not
+    # resolve, load, or require the prompt-D model file.
+    process.trackGNNSeederInferenceD1 = trackGNNSeederInference.clone(
+        model_path=cms.FileInPath("PhysicsTools/data/trackGNN_promptspecific_seeder_1612.onnx"),
+        saveEmbeddings=cms.bool(options.saveD1Embeddings),
+        outputPrefix=cms.string("D1Seeder"),
+        edgeColumnPrefix=cms.string("d1Seeder"),
+    )
+    process.trackGNND1SeedScore = trackGNND1SeedScore.clone()
 process.trackGNNSeedProducer = trackGNNSeedProducer.clone(maxSeeds=cms.uint32(options.maxSeeds))
 process.trackGNNPFContext = trackGNNPFContext.clone(
     minChargedPt=cms.double(options.minChargedPt),
@@ -155,6 +170,10 @@ modules = (
     * process.trackGNNVertexContext
     * process.standardSVTable
 )
+if options.enableD1Inference:
+    # D1 runs on the shared graph and frozen Seed rows before MC-only truth
+    # producers are appended to this path.
+    modules = modules * process.trackGNNSeederInferenceD1 * process.trackGNND1SeedScore
 if options.isMC:
     modules = (
         process.customMergedGenParticles
@@ -195,6 +214,11 @@ if options.enableHiggsVertexContext:
     output_commands.append("keep nanoaodFlatTable_trackGNNHiggsVertexContext_*_*")
 if options.enableGenHiggsContext:
     output_commands.append("keep nanoaodFlatTable_trackGNNGenHiggsContext_*_*")
+if options.enableD1Inference:
+    output_commands += [
+        "keep nanoaodFlatTable_trackGNNSeederInferenceD1_*_*",
+        "keep nanoaodFlatTable_trackGNND1SeedScore_*_*",
+    ]
 if options.isMC:
     output_commands += [
         "keep nanoaodFlatTable_genVertexTable_*_*",

@@ -43,6 +43,8 @@ private:
   edm::ESGetToken<TransientTrackBuilder, TransientTrackRecord> theTTBToken;
 
   bool saveEmbeddings_;
+  std::string outputPrefix_;
+  std::string edgeColumnPrefix_;
 
 };
 
@@ -58,10 +60,12 @@ TrackGNNSeederInferenceProducer::TrackGNNSeederInferenceProducer(const edm::Para
   ip3dValueToken_(consumes<edm::ValueMap<float>>(iConfig.getParameter<edm::InputTag>("ip3dValueSrc"))),
   trackPairToken_(consumes<nanoaod::FlatTable>(iConfig.getParameter<edm::InputTag>("trackPairSrc"))),
   theTTBToken(esConsumes<TransientTrackBuilder, TransientTrackRecord>(edm::ESInputTag("", "TransientTrackBuilder"))),
-  saveEmbeddings_(iConfig.getParameter<bool>("saveEmbeddings"))
+  saveEmbeddings_(iConfig.getParameter<bool>("saveEmbeddings")),
+  outputPrefix_(iConfig.getParameter<std::string>("outputPrefix")),
+  edgeColumnPrefix_(iConfig.getParameter<std::string>("edgeColumnPrefix"))
 {
-    produces<nanoaod::FlatTable>("SeederNode");
-    if (saveEmbeddings_) produces<nanoaod::FlatTable>("SeederEmbedding");
+    produces<nanoaod::FlatTable>(outputPrefix_ + "Node");
+    if (saveEmbeddings_) produces<nanoaod::FlatTable>(outputPrefix_ + "Embedding");
     produces<nanoaod::FlatTable>("trackPair");  // extension of TrackPairFeaturesProducer table
 
 }
@@ -116,17 +120,23 @@ void TrackGNNSeederInferenceProducer::produce(edm::Event& iEvent,const edm::Even
     for (size_t i = 0; i < num_tracks; ++i) originalTrackIdx[i] = static_cast<int>(i);
 
     auto putTables = [&]() {
-        auto nodeTable = std::make_unique<nanoaod::FlatTable>(num_tracks, "SeederNode", false);
+        const std::string nodeTableName = outputPrefix_ + "Node";
+        const std::string embeddingTableName = outputPrefix_ + "Embedding";
+        const std::string logitDoc = outputPrefix_ == "Seeder"
+            ? "raw binary logit for accepted generator-level hadron-decay membership; -1 when invalid"
+            : "raw prompt-D D1 binary logit; -1 when invalid";
+        const std::string scoreDoc = outputPrefix_ == "Seeder"
+            ? "sigmoid binary hadron-association score; not prompt-D-specific or necessarily calibrated; -1 when invalid"
+            : "sigmoid prompt-D D1 score; -1 when invalid";
+        auto nodeTable = std::make_unique<nanoaod::FlatTable>(num_tracks, nodeTableName, false);
         nodeTable->addColumn<int>("trackIdx", originalTrackIdx, "row index in the original filteredTracks collection");
         nodeTable->addColumn<int>("valid", nodeValid, "1 if finite node model outputs were produced, else 0");
-        nodeTable->addColumn<float>("logit", nodeLogits,
-                                    "raw binary logit for accepted generator-level hadron-decay membership; -1 when invalid");
-        nodeTable->addColumn<float>("score", nodeScores,
-                                    "sigmoid binary hadron-association score; not prompt-D-specific or necessarily calibrated; -1 when invalid");
-        iEvent.put(std::move(nodeTable), "SeederNode");
+        nodeTable->addColumn<float>("logit", nodeLogits, logitDoc);
+        nodeTable->addColumn<float>("score", nodeScores, scoreDoc);
+        iEvent.put(std::move(nodeTable), nodeTableName);
 
         if (saveEmbeddings_) {
-            auto embeddingTable = std::make_unique<nanoaod::FlatTable>(num_tracks, "SeederEmbedding", false);
+            auto embeddingTable = std::make_unique<nanoaod::FlatTable>(num_tracks, embeddingTableName, false);
             embeddingTable->addColumn<int>("trackIdx", originalTrackIdx, "row index in the original filteredTracks collection");
             embeddingTable->addColumn<int>("valid", embeddingValid, "1 if all 128 embedding values are finite, else 0");
             for (int k = 0; k < 128; ++k) {
@@ -134,13 +144,16 @@ void TrackGNNSeederInferenceProducer::produce(edm::Event& iEvent,const edm::Even
                 for (size_t i = 0; i < num_tracks; ++i) values[i] = nodeEmbeddings[i * 128 + k];
                 embeddingTable->addColumn<float>("emb" + std::to_string(k), values, "ONNX node embedding component; -1 when invalid");
             }
-            iEvent.put(std::move(embeddingTable), "SeederEmbedding");
+            iEvent.put(std::move(embeddingTable), embeddingTableName);
         }
 
         auto edgeTable = std::make_unique<nanoaod::FlatTable>(nPairs, "trackPair", false, true);
-        edgeTable->addColumn<float>("seederLogit", edgeLogits, "raw ONNX logit for this directed trackPair row; -1 when invalid");
-        edgeTable->addColumn<float>("seederScore", edgeProbabilities, "sigmoid of directed edge logit; -1 when invalid");
-        edgeTable->addColumn<int>("seederValid", edgeValid, "1 if this directed edge was evaluated with a finite output");
+        edgeTable->addColumn<float>(edgeColumnPrefix_ + "Logit", edgeLogits,
+                                    "raw ONNX logit for this directed trackPair row; -1 when invalid");
+        edgeTable->addColumn<float>(edgeColumnPrefix_ + "Score", edgeProbabilities,
+                                    "sigmoid of directed edge logit; -1 when invalid");
+        edgeTable->addColumn<int>(edgeColumnPrefix_ + "Valid", edgeValid,
+                                  "1 if this directed edge was evaluated with a finite output");
         iEvent.put(std::move(edgeTable), "trackPair");
     };
 
