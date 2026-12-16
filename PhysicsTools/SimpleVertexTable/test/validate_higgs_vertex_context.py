@@ -49,10 +49,11 @@ def close(actual, expected, where):
 
 
 def covariance(row, prefix):
+    p = f"{prefix}Cov" if prefix else "cov"
     return np.array([
-        [row[f"{prefix}covXX"], row[f"{prefix}covXY"], row[f"{prefix}covXZ"]],
-        [row[f"{prefix}covXY"], row[f"{prefix}covYY"], row[f"{prefix}covYZ"]],
-        [row[f"{prefix}covXZ"], row[f"{prefix}covYZ"], row[f"{prefix}covZZ"]],
+        [row[f"{p}XX"], row[f"{p}XY"], row[f"{p}XZ"]],
+        [row[f"{p}XY"], row[f"{p}YY"], row[f"{p}YZ"]],
+        [row[f"{p}XZ"], row[f"{p}YZ"], row[f"{p}ZZ"]],
     ], dtype=float)
 
 

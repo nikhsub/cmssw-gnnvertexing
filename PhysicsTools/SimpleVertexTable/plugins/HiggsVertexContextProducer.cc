@@ -210,7 +210,6 @@ namespace {
     }
 
     if (transient.isValid()) {
-      const reco::Vertex::Error& covariance = vertex.covariance();
       reco::Vertex zeroVertex(point, zeroCovariance, vertex.chi2(), vertex.ndof(), 0);
       const auto ipTrackOnly = IPTools::absoluteImpactParameter3D(transient, zeroVertex);
       if (ipTrackOnly.first) {
@@ -775,8 +774,9 @@ private:
 
   edm::EDGetTokenT<pat::MuonCollection> muonsToken_;
   edm::EDGetTokenT<pat::ElectronCollection> electronsToken_;
-  edm::EDGetTokenT<nanoaod::FlatTable> higgsToken_, zToken_, leptonToken_, leptonLinksToken_, seedsToken_;
+  edm::EDGetTokenT<nanoaod::FlatTable> higgsToken_, zToken_, leptonToken_, leptonLinksToken_;
   edm::EDGetTokenT<reco::TrackCollection> tracksToken_;
+  edm::EDGetTokenT<nanoaod::FlatTable> seedsToken_;
   edm::ESGetToken<TransientTrackBuilder, TransientTrackRecord> transientTrackBuilderToken_;
   KalmanVertexFitter fitter_;
 };
