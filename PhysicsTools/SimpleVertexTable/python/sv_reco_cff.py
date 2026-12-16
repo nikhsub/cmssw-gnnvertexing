@@ -116,6 +116,8 @@ trackGNNGenHiggsContext = cms.EDProducer("GenHiggsContextProducer",
     gvDaughtersTable = cms.InputTag("genVertexTable", "GVDaughtersTable"),
     gvDaughterMatches = cms.InputTag("gvMatchTable", "GVDaughtersMatchTable"),
     seedTable = cms.InputTag("trackGNNSeedProducer", "Seed"),
+    trackTruthTable = cms.InputTag("trackPairLabels", "track"),
+    lheEvent = cms.InputTag("externalLHEProducer"),
     maxDeltaR = cms.double(0.1),
     maxRelativePt = cms.double(0.5),
 )

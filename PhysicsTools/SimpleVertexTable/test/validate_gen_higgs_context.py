@@ -1,40 +1,44 @@
 #!/usr/bin/env python3
-"""Integrity checks for Phase E generator Higgs/charm NanoAOD tables."""
+"""Independent integrity checks for Phase E generator Higgs/charm NanoAOD tables."""
 import argparse
 import math
+from collections import defaultdict, deque
 
 import awkward as ak
 import uproot
 
+MISSING = -9999.0
+
 
 def cols(tree, table, names):
-    out = {}
-    for name in names:
+    result = {}
+    for name in names.split() if isinstance(names, str) else names:
         branch = f"{table}_{name}"
         if branch not in tree.keys():
             raise AssertionError(f"Missing output branch: {branch}")
-        out[name] = ak.to_list(tree[branch].array(library="ak"))
-    return out
+        result[name] = ak.to_list(tree[branch].array(library="ak"))
+    return result
 
 
 def optional_cols(tree, table, names, nevents):
-    branches = [f"{table}_{name}" for name in names.split()]
+    names = names.split() if isinstance(names, str) else names
+    branches = [f"{table}_{name}" for name in names]
     present = [branch in tree.keys() for branch in branches]
     if not any(present):
-        return {name: [[] for _ in range(nevents)] for name in names.split()}
+        return {name: [[] for _ in range(nevents)] for name in names}
     if not all(present):
         raise AssertionError(f"Incomplete optional table {table}")
-    return cols(tree, table, names.split())
+    return cols(tree, table, names)
 
 
 def singleton_cols(tree, table, names):
-    result = cols(tree, table, names.split())
-    for name, values in result.items():
+    result = cols(tree, table, names)
+    for name, events in result.items():
         normalized = []
-        for event, value in enumerate(values):
+        for iev, value in enumerate(events):
             if isinstance(value, list):
                 if len(value) != 1:
-                    raise AssertionError(f"Expected singleton {table}_{name} in event {event}")
+                    raise AssertionError(f"Expected one event scalar for {table}_{name}, event {iev}")
                 value = value[0]
             normalized.append(value)
         result[name] = normalized
@@ -42,9 +46,7 @@ def singleton_cols(tree, table, names):
 
 
 def nrows(table):
-    if not table:
-        return 0
-    return len(next(iter(table.values())))
+    return len(next(iter(table.values()))) if table else 0
 
 
 def refs(values, upper, label, allow_missing=True):
@@ -55,43 +57,113 @@ def refs(values, upper, label, allow_missing=True):
             raise AssertionError(f"{label}[{i}]={value} outside [0,{upper})")
 
 
-def finite_p4(table, prefix, valid):
-    for i, is_valid in enumerate(valid):
-        values = [table[f"{prefix}{c}"][i]
-                  for c in ("Px", "Py", "Pz", "Energy")]
-        if is_valid:
+def p4(table, prefix, i):
+    return tuple(float(table[f"{prefix}{axis}"][i]) for axis in ("Px", "Py", "Pz", "Energy"))
+
+
+def eta(v):
+    momentum = math.sqrt(sum(x * x for x in v[:3]))
+    if momentum == abs(v[2]):
+        return math.copysign(math.inf, v[2])
+    return 0.5 * math.log((momentum + v[2]) / (momentum - v[2]))
+
+
+def delta_phi(a, b):
+    return math.atan2(math.sin(a - b), math.cos(a - b))
+
+
+def delta_r(a, b):
+    return math.hypot(eta(a) - eta(b), delta_phi(math.atan2(a[1], a[0]), math.atan2(b[1], b[0])))
+
+
+def add4(a, b):
+    return tuple(x + y for x, y in zip(a, b))
+
+
+def p4_close(a, b, where, atol=3.e-4, rtol=3.e-5):
+    for x, y in zip(a, b):
+        if not math.isfinite(x) or not math.isclose(x, y, rel_tol=rtol, abs_tol=atol):
+            raise AssertionError(f"p4 mismatch at {where}: {a} vs {b}")
+
+
+def check_p4(table, prefix, valid, where):
+    for i, ok in enumerate(valid):
+        values = p4(table, prefix, i)
+        if ok:
             if not all(math.isfinite(x) for x in values):
-                raise AssertionError(f"non-finite valid {prefix} p4 row {i}")
-        elif any(x != -9999 for x in values):
-            raise AssertionError(f"invalid {prefix} p4 lacks -9999 sentinel row {i}")
+                raise AssertionError(f"nonfinite valid p4 {where}[{i}]")
+        elif any(x != MISSING for x in values):
+            raise AssertionError(f"invalid p4 lacks {MISSING} sentinel at {where}[{i}]")
+
+
+def solve_optimal(reco_rows, edges_by_reco):
+    """Max-cardinality, then minimum sum(dR + 1e-6*relative-pT); stable gen-row tie."""
+    best_card, best_cost, best = -1, float("inf"), None
+    assignment = [-1] * len(reco_rows)
+    used = set()
+
+    def visit(pos, cardinality, cost):
+        nonlocal best_card, best_cost, best
+        if cardinality + len(reco_rows) - pos < best_card:
+            return
+        if pos == len(reco_rows):
+            candidate = tuple(assignment)
+            if cardinality > best_card or (cardinality == best_card and cost < best_cost) or (
+                    cardinality == best_card and cost == best_cost and (best is None or candidate < best)):
+                best_card, best_cost, best = cardinality, cost, candidate
+            return
+        assignment[pos] = -1
+        visit(pos + 1, cardinality, cost)
+        for gen_idx, dr, rel in edges_by_reco[pos]:
+            if gen_idx in used:
+                continue
+            used.add(gen_idx)
+            assignment[pos] = gen_idx
+            visit(pos + 1, cardinality + 1, cost + dr + 1.e-6 * rel)
+            used.remove(gen_idx)
+        assignment[pos] = -1
+
+    visit(0, 0, 0.)
+    return best, best_card, best_cost
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("root_file")
     ap.add_argument("--max-events", type=int, default=None)
+    ap.add_argument("--max-delta-r", type=float, default=0.1)
+    ap.add_argument("--max-relative-pt", type=float, default=0.5)
     args = ap.parse_args()
     with uproot.open(args.root_file) as root:
         tree = root["Events"]
         tables = {
-            "GenHiggs": cols(tree, "GenHiggs", "genPartIdx firstCopyGenPartIdx lastCopyGenPartIdx motherGenPartIdx p4Valid px py pz energy mass ancestryValid copyChainAmbiguous".split()),
-            "GenZ": cols(tree, "GenZ", "genPartIdx firstCopyGenPartIdx lastCopyGenPartIdx motherGenPartIdx higgsIdx nHiggsAncestors higgsAncestryValid higgsAncestryAmbiguous p4Valid px py pz energy mass decayClass directTauPair hasTauElectron hasTauMuon".split()),
-            "GenLepton": cols(tree, "GenLepton", "genPartIdx firstCopyGenPartIdx lastCopyGenPartIdx motherGenPartIdx zIdx higgsIdx tauAncestorGenPartIdx pdgId charge decayClass p4Valid dressedP4Valid ancestryValid ancestryAmbiguous nDressedPhotons dressingAmbiguous barePx barePy barePz bareEnergy dressedPx dressedPy dressedPz dressedEnergy".split()),
-            "GenLeptonZLink": cols(tree, "GenLeptonZLink", "genLeptonIdx genZIdx tauAncestorGenPartIdx ancestryAmbiguous".split()),
-            "GenAssociatedCharm": cols(tree, "GenAssociatedCharm", "genPartIdx firstCopyGenPartIdx lastCopyGenPartIdx motherGenPartIdx daughterGenPartIdx pdgId p4Valid ancestryValid ancestryAmbiguous copyChainAmbiguous descendantLinksValid higgsIdx nHiggsAncestors bottomAncestorGenPartIdx nBottomAncestors commonHiggsProductionAncestorGenPartIdx hasCommonHiggsProductionAncestor isAssociatedProductionCandidate".split()),
-            "GenCharmHadron": cols(tree, "GenCharmHadron", "genPartIdx firstCopyGenPartIdx lastCopyGenPartIdx pdgId p4Valid ancestryValid ancestryAmbiguous bottomAncestorGenPartIdx fromBottom nBottomAncestors nHiggsAncestors gvIdx nGVMatches gvMatchAmbiguous".split()),
-            "GenCharmAncestry": cols(tree, "GenCharmAncestry", "genCharmIdx genCharmHadronIdx gvIdx associationStatus fromBottom ancestryAmbiguous".split()),
-            "GenCharmRelations": cols(tree, "GenCharmRelations", "genCharmIdx genPartIdx relationType relationIndex".split()),
-            "GenCharmTrackLink": cols(tree, "GenCharmTrackLink", "genCharmIdx genCharmHadronIdx gvIdx gvDaughterIdx genPartIdx trackIdx".split()),
-            "GenCharmSeedLink": cols(tree, "GenCharmSeedLink", "genCharmIdx genCharmHadronIdx gvIdx gvDaughterIdx trackIdx seedIdx seedTrackSlot".split()),
-            "GenRecoLeptonMatch": cols(tree, "GenRecoLeptonMatch", "recoHiggsIdx recoLeptonIdx genLeptonIdx genPartIdx genZIdx matchValid matchAmbiguous tauMediated nGenOptions nRecoOptions deltaR relativePtDifference".split()),
-            "GenHiggsSummary": singleton_cols(tree, "GenHiggsSummary", "inputMissingMask genInputValid recoInputValid gvInputValid gvDaughtersInputValid gvTrackMatchInputValid seedInputValid nGenParticles nGenHiggs nGenZ nGenLepton nGenAssociatedCharm nGenCharmHadron nGenCharmAncestry nGenCharmTrackLink nGenCharmSeedLink nGenRecoLeptonMatch".split()),
+            "GenHiggs": cols(tree, "GenHiggs", "genPartIdx firstCopyGenPartIdx lastCopyGenPartIdx motherGenPartIdx pdgId p4Valid px py pz energy mass ancestryValid copyChainAmbiguous"),
+            "GenZ": cols(tree, "GenZ", "genPartIdx firstCopyGenPartIdx lastCopyGenPartIdx motherGenPartIdx higgsIdx nHiggsAncestors higgsAncestryValid higgsAncestryAmbiguous pdgId p4Valid px py pz energy mass decayClass directTauPair hasTauElectron hasTauMuon"),
+            "GenLepton": cols(tree, "GenLepton", "genPartIdx firstCopyGenPartIdx lastCopyGenPartIdx motherGenPartIdx zIdx higgsIdx tauAncestorGenPartIdx pdgId charge status decayClass terminalStatus1 nominalMatchEligible isDirectZDaughter isDirectTauProduct p4Valid dressedP4Valid ancestryValid ancestryAmbiguous nDressedPhotons dressingAmbiguous barePx barePy barePz bareEnergy dressedPx dressedPy dressedPz dressedEnergy"),
+            "GenLeptonZLink": cols(tree, "GenLeptonZLink", "genLeptonIdx genZIdx tauAncestorGenPartIdx ancestryAmbiguous"),
+            "GenAssociatedCharm": cols(tree, "GenAssociatedCharm", "genPartIdx firstCopyGenPartIdx lastCopyGenPartIdx motherGenPartIdx daughterGenPartIdx pdgId status statusFlags p4Valid px py pz energy firstCopyP4Valid firstPx firstPy firstPz firstEnergy firstCopyStatus firstCopyStatusFlags lastCopyStatusFlags hardProcessGenPartIdx nHardProcessCopies hardProcessStatus hardProcessStatusFlags hardProcessRole hardProcessRoleValid hardProcessP4Valid hardPx hardPy hardPz hardEnergy ancestryValid descendantsValid unresolvedReference ancestryAmbiguous copyChainAmbiguous copyChainBranching copyChainCycle higgsIdx nHiggsAncestors bottomAncestorGenPartIdx nBottomAncestors commonHiggsProductionAncestorGenPartIdx hasCommonHiggsProductionAncestor isAssociatedProductionCandidate"),
+            "GenAssociatedCharmHardCopies": cols(tree, "GenAssociatedCharmHardCopies", "genCharmIdx genPartIdx status statusFlags p4Valid px py pz energy"),
+            "GenCharmHadron": cols(tree, "GenCharmHadron", "genPartIdx firstCopyGenPartIdx lastCopyGenPartIdx pdgId p4Valid ancestryValid descendantLinksValid ancestryAmbiguous copyChainAmbiguous copyChainBranching copyChainCycle unresolvedReference bottomAncestorGenPartIdx fromBottom nBottomAncestors nHiggsAncestors hasCharmQuarkAncestor nCharmAncestors multipleCharmAncestors gvIdx nGVMatches gvMatchAmbiguous"),
+            "GenCharmHadronCopies": cols(tree, "GenCharmHadronCopies", "genCharmHadronIdx genPartIdx"),
+            "GenCharmHadronGV": cols(tree, "GenCharmHadronGV", "genCharmHadronIdx gvIdx gvGenPartIdx"),
+            "GenCharmAncestry": cols(tree, "GenCharmAncestry", "genCharmIdx genCharmHadronIdx gvIdx associationStatus fromBottom ancestryAmbiguous"),
+            "GenCharmRelations": cols(tree, "GenCharmRelations", "genCharmIdx genPartIdx relationType relationIndex"),
+            "GenCharmTrackLink": cols(tree, "GenCharmTrackLink", "genCharmIdx genCharmHadronIdx gvIdx gvDaughterIdx genPartIdx trackIdx trackHadronIdx"),
+            "GenCharmSeedLink": cols(tree, "GenCharmSeedLink", "genCharmIdx genCharmHadronIdx gvIdx gvDaughterIdx trackIdx seedIdx seedTrackSlot"),
+            "GenCharmSeedPair": cols(tree, "GenCharmSeedPair", "genCharmIdx genCharmHadronIdx gvIdx seedIdx track1Idx track2Idx"),
+            "GenParticleMetadata": cols(tree, "GenParticleMetadata", "genPartIdx pdgId status statusFlags copyChainIdx nMothers nDaughters unresolvedMother unresolvedDaughter p4Valid px py pz energy productionVertexValid vx vy vz"),
+            "GenParticleRelations": cols(tree, "GenParticleRelations", "srcGenPartIdx dstGenPartIdx relationType"),
+            "GenCharmLHE": cols(tree, "GenCharmLHE", "lhePartIdx pdgId lheStatus role mother1LHEIdx mother2LHEIdx p4Valid px py pz energy"),
+            "GenPhotonDressing": cols(tree, "GenPhotonDressing", "genPartIdx genZIdx genLeptonIdx nLeptonOptions nZOptions isHadronDecayPhoton nominalAssigned deltaR"),
+            "GenRecoLeptonMatch": cols(tree, "GenRecoLeptonMatch", "recoHiggsIdx recoLeptonIdx genLeptonIdx genPartIdx genZIdx matchValid matchAmbiguous tauMediated nGenOptions nRecoOptions deltaR relativePtDifference"),
+            "GenHiggsSummary": singleton_cols(tree, "GenHiggsSummary", "inputMissingMask genInputValid recoInputValid gvInputValid gvDaughtersInputValid gvTrackMatchInputValid seedInputValid lheInputValid trackHadidxInputValid nGenParticles nLHEParticles nGenHiggs nGenZ nGenLepton nGenAssociatedCharm nGenAssociatedCharmHardCopies nGenCharmHadron nGenCharmAncestry nGenCharmTrackLink nGenCharmSeedLink nGenCharmHadronGV nGenCharmHadronCopies nGenCharmSeedPair nGenParticleMetadata nGenParticleRelations nGenCharmLHE nGenPhotonDressing nGenRecoLeptonMatch"),
         }
         base = {
-            "GVTable": cols(tree, "GVTable", "genPartIdx".split()),
-            "GVDaughters": cols(tree, "GVDaughters", "genPartIdx hadronIndex trkIdx".split()),
-            "Seed": cols(tree, "Seed", "trk1Idx trk2Idx".split()),
-            "track": cols(tree, "track", "pt".split()),
+            # NanoAOD table is named GV; GVTable is only the EDM instance label.
+            "GV": cols(tree, "GV", "genPartIdx"),
+            "GVDaughters": cols(tree, "GVDaughters", "genPartIdx hadronIndex trkIdx"),
+            "Seed": cols(tree, "Seed", "trk1Idx trk2Idx"),
+            "track": optional_cols(tree, "track", "pt hadidx", tree.num_entries),
             "CtxHiggs": optional_cols(tree, "CtxHiggs", "isBest z1Idx z2Idx", tree.num_entries),
             "CtxZ": optional_cols(tree, "CtxZ", "lepton1Idx lepton2Idx", tree.num_entries),
             "CtxLepton": optional_cols(tree, "CtxLepton", "pdgId charge validP4 barePx barePy barePz bareEnergy", tree.num_entries),
@@ -99,208 +171,553 @@ def main():
         nevents = tree.num_entries if args.max_events is None else min(tree.num_entries, args.max_events)
         totals = {name: 0 for name in tables}
         for ev in range(nevents):
-            t = {name: {col: values[ev] for col, values in table.items()}
-                 for name, table in tables.items()}
-            b = {name: {col: values[ev] for col, values in table.items()}
-                 for name, table in base.items()}
-            summary = t["GenHiggsSummary"]
-            for table, field, count in (("GenHiggs", "nGenHiggs", "GenHiggs"),
-                                        ("GenZ", "nGenZ", "GenZ"),
-                                        ("GenLepton", "nGenLepton", "GenLepton"),
-                                        ("GenAssociatedCharm", "nGenAssociatedCharm", "GenAssociatedCharm"),
-                                        ("GenCharmHadron", "nGenCharmHadron", "GenCharmHadron"),
-                                        ("GenCharmAncestry", "nGenCharmAncestry", "GenCharmAncestry"),
-                                        ("GenCharmTrackLink", "nGenCharmTrackLink", "GenCharmTrackLink"),
-                                        ("GenCharmSeedLink", "nGenCharmSeedLink", "GenCharmSeedLink"),
-                                        ("GenRecoLeptonMatch", "nGenRecoLeptonMatch", "GenRecoLeptonMatch")):
-                if summary[field] != nrows(t[table]):
-                    raise AssertionError(f"event {ev}: {field} disagrees with {table} rows")
-            n_gen = summary["nGenParticles"]
-            n_h, n_z = nrows(t["GenHiggs"]), nrows(t["GenZ"])
-            n_l, n_c, n_ch = nrows(t["GenLepton"]), nrows(t["GenAssociatedCharm"]), nrows(t["GenCharmHadron"])
-            n_gv = nrows(b["GVTable"])
-            n_dau = nrows(b["GVDaughters"])
-            refs(b["GVTable"]["genPartIdx"], n_gen, "GVTable.genPartIdx", False)
+            t = {name: {col: values[ev] for col, values in table.items()} for name, table in tables.items()}
+            b = {name: {col: values[ev] for col, values in table.items()} for name, table in base.items()}
+            s = t["GenHiggsSummary"]
+            row_counts = {
+                "GenHiggs": "nGenHiggs", "GenZ": "nGenZ", "GenLepton": "nGenLepton",
+                "GenAssociatedCharm": "nGenAssociatedCharm", "GenAssociatedCharmHardCopies": "nGenAssociatedCharmHardCopies",
+                "GenCharmHadron": "nGenCharmHadron", "GenCharmAncestry": "nGenCharmAncestry",
+                "GenCharmTrackLink": "nGenCharmTrackLink", "GenCharmSeedLink": "nGenCharmSeedLink",
+                "GenCharmHadronGV": "nGenCharmHadronGV", "GenCharmHadronCopies": "nGenCharmHadronCopies",
+                "GenCharmSeedPair": "nGenCharmSeedPair", "GenParticleMetadata": "nGenParticleMetadata",
+                "GenParticleRelations": "nGenParticleRelations", "GenCharmLHE": "nGenCharmLHE",
+                "GenPhotonDressing": "nGenPhotonDressing", "GenRecoLeptonMatch": "nGenRecoLeptonMatch",
+            }
+            for table, field in row_counts.items():
+                if s[field] != nrows(t[table]):
+                    raise AssertionError(f"event {ev}: {field} disagrees with {table} row count")
+
+            n_gen = s["nGenParticles"]
+            n_h, n_z, n_l = nrows(t["GenHiggs"]), nrows(t["GenZ"]), nrows(t["GenLepton"])
+            n_c, n_ch = nrows(t["GenAssociatedCharm"]), nrows(t["GenCharmHadron"])
+            n_gv, n_dau = nrows(b["GV"]), nrows(b["GVDaughters"])
+            n_track, n_seed = nrows(b["track"]), nrows(b["Seed"])
+            gv_source = b["GV"]["genPartIdx"]
+            gv_rows_by_gen = defaultdict(set)
+            for gv_idx, gen_idx in enumerate(gv_source):
+                if gen_idx < 0 or gen_idx >= n_gen:
+                    raise AssertionError(f"event {ev}: GV.genPartIdx[{gv_idx}] out of merged-gen range")
+                gv_rows_by_gen[gen_idx].add(gv_idx)
             refs(b["GVDaughters"]["genPartIdx"], n_gen, "GVDaughters.genPartIdx", False)
             refs(b["GVDaughters"]["hadronIndex"], n_gv, "GVDaughters.hadronIndex", False)
-            n_track = len(b["GVDaughters"]["trkIdx"])
-            n_seed = nrows(b["Seed"])
-            n_graph_tracks = nrows(b["track"])
-            for name, count in (("GenHiggs", n_h), ("GenZ", n_z), ("GenLepton", n_l),
-                                ("GenAssociatedCharm", n_c), ("GenCharmHadron", n_ch)):
-                refs(t[name]["genPartIdx"], n_gen, f"{name}.genPartIdx", False)
-                refs(t[name]["firstCopyGenPartIdx"], n_gen, f"{name}.firstCopyGenPartIdx", False)
-                refs(t[name]["lastCopyGenPartIdx"], n_gen, f"{name}.lastCopyGenPartIdx", False)
-                if t[name]["genPartIdx"] != t[name]["lastCopyGenPartIdx"]:
+            refs(b["GVDaughters"]["trkIdx"], n_track, "GVDaughters.trkIdx")
+
+            # All direct source and copy references are event-local merged collection indices.
+            for name in ("GenHiggs", "GenZ", "GenLepton", "GenAssociatedCharm", "GenCharmHadron"):
+                tab = t[name]
+                refs(tab["genPartIdx"], n_gen, f"{name}.genPartIdx", False)
+                refs(tab["firstCopyGenPartIdx"], n_gen, f"{name}.firstCopyGenPartIdx", False)
+                refs(tab["lastCopyGenPartIdx"], n_gen, f"{name}.lastCopyGenPartIdx", False)
+                if tab["genPartIdx"] != tab["lastCopyGenPartIdx"]:
                     raise AssertionError(f"event {ev}: {name}.genPartIdx is not its last-copy identity")
             refs(t["GenHiggs"]["motherGenPartIdx"], n_gen, "GenHiggs.motherGenPartIdx")
-            refs(t["GenZ"]["higgsIdx"], n_h, "GenZ.higgsIdx")
             refs(t["GenZ"]["motherGenPartIdx"], n_gen, "GenZ.motherGenPartIdx")
+            refs(t["GenZ"]["higgsIdx"], n_h, "GenZ.higgsIdx")
+            refs(t["GenLepton"]["motherGenPartIdx"], n_gen, "GenLepton.motherGenPartIdx")
+            refs(t["GenLepton"]["tauAncestorGenPartIdx"], n_gen, "GenLepton.tauAncestorGenPartIdx")
             refs(t["GenLepton"]["zIdx"], n_z, "GenLepton.zIdx")
             refs(t["GenLepton"]["higgsIdx"], n_h, "GenLepton.higgsIdx")
-            refs(t["GenLepton"]["tauAncestorGenPartIdx"], n_gen, "GenLepton.tauAncestorGenPartIdx")
-            refs(t["GenLepton"]["motherGenPartIdx"], n_gen, "GenLepton.motherGenPartIdx")
-            for i, zidx in enumerate(t["GenLepton"]["zIdx"]):
-                if zidx >= 0 and t["GenLepton"]["higgsIdx"][i] != t["GenZ"]["higgsIdx"][zidx]:
-                    raise AssertionError(f"event {ev}: GenLepton to GenZ Higgs ancestry mismatch")
-            for name, prefix, valid in (("GenHiggs", "", t["GenHiggs"]["p4Valid"]),
-                                        ("GenZ", "", t["GenZ"]["p4Valid"])):
-                for i, ok in enumerate(valid):
-                    p = [t[name][c][i] for c in ("px", "py", "pz", "energy")]
-                    if ok and not all(math.isfinite(x) for x in p):
-                        raise AssertionError(f"event {ev}: nonfinite {name} p4 row {i}")
-                    if not ok and any(x != -9999 for x in p):
-                        raise AssertionError(f"event {ev}: invalid {name} p4 missing sentinel row {i}")
-            for row in t["GenLeptonZLink"]["genLeptonIdx"]:
-                if row < 0 or row >= n_l:
-                    raise AssertionError(f"event {ev}: GenLeptonZLink lepton reference invalid")
-            refs(t["GenLeptonZLink"]["genZIdx"], n_z, "GenLeptonZLink.genZIdx", False)
+
+            # Generator metadata and exact edge rows are sufficient to interpret the stored indices offline.
+            meta = t["GenParticleMetadata"]
+            meta_by_gen = {}
+            for i, gen_idx in enumerate(meta["genPartIdx"]):
+                if gen_idx in meta_by_gen or gen_idx < 0 or gen_idx >= n_gen:
+                    raise AssertionError(f"event {ev}: duplicate/invalid GenParticleMetadata identity {gen_idx}")
+                meta_by_gen[gen_idx] = i
+            relation_edges = set()
+            mothers = defaultdict(set)
+            daughters = defaultdict(set)
+            for i, (src, dst, kind) in enumerate(zip(t["GenParticleRelations"]["srcGenPartIdx"],
+                                                       t["GenParticleRelations"]["dstGenPartIdx"],
+                                                       t["GenParticleRelations"]["relationType"])):
+                if src not in meta_by_gen:
+                    raise AssertionError(f"event {ev}: GenParticleRelations source absent from metadata")
+                if kind in (0, 1):
+                    if dst not in meta_by_gen:
+                        raise AssertionError(f"event {ev}: GenParticleRelations target absent from metadata")
+                    relation_edges.add((src, dst, kind))
+                    (mothers[src] if kind == 0 else daughters[src]).add(dst)
+                elif kind not in (2, 3) or dst != -1:
+                    raise AssertionError(f"event {ev}: malformed unresolved particle relation")
+            for src, dst, kind in relation_edges:
+                reciprocal = (dst, src, 1 if kind == 0 else 0)
+                if reciprocal not in relation_edges:
+                    raise AssertionError(f"event {ev}: mother/daughter relation is not reciprocal")
+            for gen_idx, mi in meta_by_gen.items():
+                if len(mothers[gen_idx]) > meta["nMothers"][mi] or len(daughters[gen_idx]) > meta["nDaughters"][mi]:
+                    raise AssertionError(f"event {ev}: saved relation count exceeds metadata count")
+                unresolved_m = any(src == gen_idx and kind == 2 for src, _, kind in zip(
+                    t["GenParticleRelations"]["srcGenPartIdx"], t["GenParticleRelations"]["dstGenPartIdx"], t["GenParticleRelations"]["relationType"]))
+                unresolved_d = any(src == gen_idx and kind == 3 for src, _, kind in zip(
+                    t["GenParticleRelations"]["srcGenPartIdx"], t["GenParticleRelations"]["dstGenPartIdx"], t["GenParticleRelations"]["relationType"]))
+                if bool(meta["unresolvedMother"][mi]) != unresolved_m or bool(meta["unresolvedDaughter"][mi]) != unresolved_d:
+                    raise AssertionError(f"event {ev}: unresolved metadata flags disagree with relation rows")
+            def ancestor_nodes(start):
+                result, queue = set(), deque([start])
+                while queue:
+                    node = queue.popleft()
+                    for parent in mothers[node]:
+                        if parent not in result:
+                            result.add(parent); queue.append(parent)
+                return result
+
+            # Lepton semantics and terminal status requirement for nominal matching.
+            check_p4(t["GenLepton"], "bare", t["GenLepton"]["p4Valid"], "GenLepton bare")
+            check_p4(t["GenLepton"], "dressed", t["GenLepton"]["dressedP4Valid"], "GenLepton dressed")
             links = set(zip(t["GenLeptonZLink"]["genLeptonIdx"], t["GenLeptonZLink"]["genZIdx"]))
-            for li, zi in enumerate(t["GenLepton"]["zIdx"]):
-                if zi >= 0 and (li, zi) not in links:
-                    raise AssertionError(f"event {ev}: GenLepton lacks reciprocal GenLeptonZLink")
-            finite_p4(t["GenLepton"], "bare", t["GenLepton"]["p4Valid"])
-            finite_p4(t["GenLepton"], "dressed", t["GenLepton"]["dressedP4Valid"])
-            for i, cls in enumerate(t["GenZ"]["decayClass"]):
-                if cls in (4, 5, 6) and not t["GenZ"]["directTauPair"][i]:
-                    raise AssertionError(f"event {ev}: tau-mediated Z class without direct tau pair")
-            refs(t["GenAssociatedCharm"]["higgsIdx"], n_h, "GenAssociatedCharm.higgsIdx")
-            refs(t["GenAssociatedCharm"]["motherGenPartIdx"], n_gen, "GenAssociatedCharm.motherGenPartIdx")
-            refs(t["GenAssociatedCharm"]["daughterGenPartIdx"], n_gen, "GenAssociatedCharm.daughterGenPartIdx")
-            refs(t["GenAssociatedCharm"]["bottomAncestorGenPartIdx"], n_gen, "GenAssociatedCharm.bottomAncestorGenPartIdx")
-            for i, valid_desc in enumerate(t["GenAssociatedCharm"]["descendantLinksValid"]):
-                if not valid_desc and not t["GenAssociatedCharm"]["ancestryAmbiguous"][i]:
-                    raise AssertionError(f"event {ev}: unresolved charm descendants are not marked ambiguous")
-            refs(t["GenCharmHadron"]["bottomAncestorGenPartIdx"], n_gen, "GenCharmHadron.bottomAncestorGenPartIdx")
-            refs(t["GenCharmHadron"]["gvIdx"], n_gv, "GenCharmHadron.gvIdx")
-            for i, ngv in enumerate(t["GenCharmHadron"]["nGVMatches"]):
-                gv_idx = t["GenCharmHadron"]["gvIdx"][i]
-                if ngv == 0 and gv_idx != -1:
-                    raise AssertionError(f"event {ev}: charm hadron without GV multiplicity has a GV index")
-                if ngv == 1 and gv_idx < 0:
-                    raise AssertionError(f"event {ev}: unique charm hadron GV mapping lacks its index")
-                if ngv > 1 and (gv_idx != -1 or not t["GenCharmHadron"]["gvMatchAmbiguous"][i]):
-                    raise AssertionError(f"event {ev}: multiple charm hadron GV mappings not marked ambiguous")
-            for i, status in enumerate(t["GenCharmAncestry"]["associationStatus"]):
-                if status not in (0, 1, 2, 3, 4):
-                    raise AssertionError(f"event {ev}: unknown charm association status {status}")
-                hi, gi = t["GenCharmAncestry"]["genCharmHadronIdx"][i], t["GenCharmAncestry"]["gvIdx"][i]
-                if status == 0 and (hi < 0 or gi < 0):
-                    raise AssertionError(f"event {ev}: association status 0 lacks hadron/GV")
-                if status == 1 and (hi < 0 or gi != -1):
-                    raise AssertionError(f"event {ev}: association status 1 inconsistent")
-                if status == 2 and (hi != -1 or gi != -1):
-                    raise AssertionError(f"event {ev}: association status 2 inconsistent")
-                if status == 3 and (hi < 0 or gi < 0):
-                    raise AssertionError(f"event {ev}: association status 3 lacks hadron/GV")
-                if status == 4 and (hi < 0 or gi != -1 or summary["gvInputValid"]):
-                    raise AssertionError(f"event {ev}: association status 4 inconsistent with missing GV input")
-                if hi >= 0 and hi >= n_ch:
-                    raise AssertionError(f"event {ev}: charm hadron reference out of range")
-                if gi >= 0 and gi >= n_gv:
-                    raise AssertionError(f"event {ev}: GV reference out of range")
-            refs(t["GenCharmAncestry"]["genCharmIdx"], n_c, "GenCharmAncestry.genCharmIdx", False)
-            refs(t["GenCharmRelations"]["genCharmIdx"], n_c, "GenCharmRelations.genCharmIdx", False)
-            refs(t["GenCharmRelations"]["genPartIdx"], n_gen, "GenCharmRelations.genPartIdx", False)
-            if any(kind not in (0, 1, 2, 3, 4) for kind in t["GenCharmRelations"]["relationType"]):
-                raise AssertionError(f"event {ev}: unknown charm relation type")
-            for row in range(n_c):
-                member_rows = [g for c, g, typ in zip(t["GenCharmRelations"]["genCharmIdx"], t["GenCharmRelations"]["genPartIdx"], t["GenCharmRelations"]["relationType"]) if c == row and typ == 2]
-                if not member_rows:
-                    raise AssertionError(f"event {ev}: charm row {row} has no copy-chain relation rows")
-                expected = {t["GenAssociatedCharm"]["firstCopyGenPartIdx"][row],
-                            t["GenAssociatedCharm"]["lastCopyGenPartIdx"][row]}
-                if not expected.issubset(set(member_rows)):
-                    raise AssertionError(f"event {ev}: charm copy-chain relation omits a copy endpoint")
-            for ai, hadron_idx in enumerate(t["GenCharmAncestry"]["genCharmHadronIdx"]):
-                if hadron_idx < 0:
+            for i, (zidx, higgsidx, pdgid, category) in enumerate(zip(t["GenLepton"]["zIdx"], t["GenLepton"]["higgsIdx"],
+                                                                       t["GenLepton"]["pdgId"], t["GenLepton"]["decayClass"])):
+                if zidx >= 0:
+                    if (i, zidx) not in links or t["GenZ"]["higgsIdx"][zidx] != higgsidx:
+                        raise AssertionError(f"event {ev}: GenLepton Z/H references disagree with link table")
+                terminal = abs(pdgid) in (11, 13) and t["GenLepton"]["status"][i] == 1
+                if bool(t["GenLepton"]["terminalStatus1"][i]) != terminal:
+                    raise AssertionError(f"event {ev}: terminal status-1 classification incorrect")
+                first = t["GenLepton"]["firstCopyGenPartIdx"][i]
+                direct_z = any(abs(meta["pdgId"][meta_by_gen[parent]]) == 23 for parent in mothers[first])
+                same_chain = [idx for idx, mrow in meta_by_gen.items()
+                              if meta["copyChainIdx"][mrow] == meta["copyChainIdx"][meta_by_gen[first]]]
+                direct_tau_flag = any(meta["statusFlags"][meta_by_gen[idx]] & (1 << 4) for idx in same_chain)
+                direct_tau_mother = any(abs(meta["pdgId"][meta_by_gen[parent]]) == 15 for parent in mothers[first])
+                tau_ancestors = {a for a in ancestor_nodes(first) if a in meta_by_gen and abs(meta["pdgId"][meta_by_gen[a]]) == 15}
+                direct_tau = (direct_tau_flag or direct_tau_mother) and len(tau_ancestors) == 1
+                if bool(t["GenLepton"]["isDirectZDaughter"][i]) != direct_z:
+                    raise AssertionError(f"event {ev}: direct-Z flag disagrees with saved mother graph")
+                if bool(t["GenLepton"]["isDirectTauProduct"][i]) != direct_tau:
+                    raise AssertionError(f"event {ev}: direct-tau-product flag disagrees with graph/status metadata")
+                if not t["GenLepton"]["ancestryValid"][i]:
+                    expected_class = 0
+                elif abs(pdgid) == 15:
+                    expected_class = 3 if direct_z else 8
+                elif direct_z:
+                    expected_class = 1 if abs(pdgid) == 11 else 2
+                elif direct_tau:
+                    expected_class = 4 if abs(pdgid) == 11 else 5
+                else:
+                    expected_class = 6 if abs(pdgid) == 11 else 7
+                if category != expected_class:
+                    raise AssertionError(f"event {ev}: lepton decay class disagrees with direct ancestry")
+                expected_eligible = terminal and bool(t["GenLepton"]["ancestryValid"][i]) and higgsidx >= 0 and category in (1, 2, 4, 5)
+                if bool(t["GenLepton"]["nominalMatchEligible"][i]) != expected_eligible:
+                    raise AssertionError(f"event {ev}: nominal matching eligibility inconsistent with terminal status/ancestry")
+            for i, category in enumerate(t["GenZ"]["decayClass"]):
+                if category in (4, 5, 6) and not t["GenZ"]["directTauPair"][i]:
+                    raise AssertionError(f"event {ev}: tau-mediated GenZ class lacks a direct tau pair")
+
+            # Photon alternatives, nominal hadron-photon veto, and dressed-p4 closure.
+            photon_rows = t["GenPhotonDressing"]
+            assigned = defaultdict(list)
+            for i, gen_idx in enumerate(photon_rows["genPartIdx"]):
+                if gen_idx not in meta_by_gen:
+                    raise AssertionError(f"event {ev}: dressing photon missing from metadata")
+                if photon_rows["isHadronDecayPhoton"][i] and photon_rows["nominalAssigned"][i]:
+                    raise AssertionError(f"event {ev}: hadron-decay photon entered nominal dressing")
+                anc = ancestor_nodes(gen_idx)
+                hadron_ancestor = any(is_hadron_id(meta["pdgId"][meta_by_gen[a]]) for a in anc if a in meta_by_gen)
+                if bool(photon_rows["isHadronDecayPhoton"][i]) != hadron_ancestor:
+                    raise AssertionError(f"event {ev}: photon hadron-ancestry flag disagrees with metadata graph")
+                li = photon_rows["genLeptonIdx"][i]
+                if photon_rows["nominalAssigned"][i]:
+                    if li < 0 or li >= n_l or photon_rows["nZOptions"][i] != 1:
+                        raise AssertionError(f"event {ev}: nominal photon assignment has ambiguous references")
+                    if t["GenLepton"]["zIdx"][li] != photon_rows["genZIdx"][i]:
+                        raise AssertionError(f"event {ev}: dressed photon and lepton do not share the recorded Z")
+                    assigned[li].append(gen_idx)
+                    photon_p4 = tuple(meta[c][meta_by_gen[gen_idx]] for c in ("px", "py", "pz", "energy"))
+                    dr = delta_r(p4(t["GenLepton"], "bare", li), photon_p4)
+                    if not math.isclose(dr, photon_rows["deltaR"][i], rel_tol=2.e-5, abs_tol=2.e-5):
+                        raise AssertionError(f"event {ev}: photon dressing DeltaR does not recompute")
+            for li in range(n_l):
+                if t["GenLepton"]["nDressedPhotons"][li] != len(assigned[li]):
+                    raise AssertionError(f"event {ev}: dressed photon count disagrees with photon rows")
+                expected = p4(t["GenLepton"], "bare", li)
+                for photon_idx in assigned[li]:
+                    row = meta_by_gen[photon_idx]
+                    expected = add4(expected, tuple(meta[c][row] for c in ("px", "py", "pz", "energy")))
+                if t["GenLepton"]["dressedP4Valid"][li]:
+                    p4_close(p4(t["GenLepton"], "dressed", li), expected, f"event {ev} dressed lepton {li}")
+
+            # Hard-process charm copies, individual p4s/flags, and copy-chain graph diagnostics.
+            hard_rows_by_charm = defaultdict(list)
+            for pi, valid in enumerate(t["GenAssociatedCharm"]["p4Valid"]):
+                vals = tuple(t["GenAssociatedCharm"][c][pi] for c in ("px", "py", "pz", "energy"))
+                if valid and not all(math.isfinite(v) for v in vals):
+                    raise AssertionError(f"event {ev}: nonfinite valid GenAssociatedCharm p4")
+                if not valid and any(v != MISSING for v in vals):
+                    raise AssertionError(f"event {ev}: invalid GenAssociatedCharm p4 lacks sentinels")
+            check_p4(t["GenAssociatedCharm"], "first", t["GenAssociatedCharm"]["firstCopyP4Valid"], "GenAssociatedCharm first-copy")
+            check_p4(t["GenAssociatedCharm"], "hard", t["GenAssociatedCharm"]["hardProcessP4Valid"], "GenAssociatedCharm hard-copy")
+            for i, ci in enumerate(t["GenAssociatedCharmHardCopies"]["genCharmIdx"]):
+                hard_rows_by_charm[ci].append(i)
+                gen_idx = t["GenAssociatedCharmHardCopies"]["genPartIdx"][i]
+                if gen_idx not in meta_by_gen or not (t["GenAssociatedCharmHardCopies"]["statusFlags"][i] & (1 << 7)):
+                    raise AssertionError(f"event {ev}: hard-copy row lacks matching metadata/status flag")
+                p4_close(tuple(t["GenAssociatedCharmHardCopies"][c][i] for c in ("px", "py", "pz", "energy")),
+                         tuple(meta[c][meta_by_gen[gen_idx]] for c in ("px", "py", "pz", "energy")),
+                         f"event {ev} hard charm {gen_idx}")
+            charm_members = defaultdict(set)
+            charm_ancestors = defaultdict(set)
+            charm_descendants = defaultdict(set)
+            for ci, gen_idx, relation_type in zip(t["GenCharmRelations"]["genCharmIdx"], t["GenCharmRelations"]["genPartIdx"], t["GenCharmRelations"]["relationType"]):
+                if relation_type == 2: charm_members[ci].add(gen_idx)
+                elif relation_type == 3: charm_ancestors[ci].add(gen_idx)
+                elif relation_type == 4: charm_descendants[ci].add(gen_idx)
+            if len(charm_members) and len(t["GenCharmRelations"]["genPartIdx"]) != len(set(zip(
+                    t["GenCharmRelations"]["genCharmIdx"], t["GenCharmRelations"]["genPartIdx"], t["GenCharmRelations"]["relationType"]))):
+                raise AssertionError(f"event {ev}: duplicate charm relation rows")
+            derived_descendants = {}
+            for ci in range(n_c):
+                charm = t["GenAssociatedCharm"]
+                if charm["nHardProcessCopies"][ci] != len(hard_rows_by_charm[ci]):
+                    raise AssertionError(f"event {ev}: hard copy multiplicity mismatch for charm row {ci}")
+                hard_idx = charm["hardProcessGenPartIdx"][ci]
+                if len(hard_rows_by_charm[ci]) == 1:
+                    hr = hard_rows_by_charm[ci][0]
+                    if hard_idx != t["GenAssociatedCharmHardCopies"]["genPartIdx"][hr]:
+                        raise AssertionError(f"event {ev}: unique hard-copy reference mismatch")
+                    if (charm["hardProcessStatus"][ci] != t["GenAssociatedCharmHardCopies"]["status"][hr] or
+                            charm["hardProcessStatusFlags"][ci] != t["GenAssociatedCharmHardCopies"]["statusFlags"][hr]):
+                        raise AssertionError(f"event {ev}: scalar hard-copy status/flags mismatch")
+                    p4_close(tuple(charm[c][ci] for c in ("hardPx", "hardPy", "hardPz", "hardEnergy")),
+                             tuple(t["GenAssociatedCharmHardCopies"][c][hr] for c in ("px", "py", "pz", "energy")),
+                             f"event {ev} scalar hard charm {ci}")
+                elif hard_idx != -1 or charm["hardProcessP4Valid"][ci]:
+                    raise AssertionError(f"event {ev}: non-unique hard-copy provenance is not marked unresolved")
+                if charm["hardProcessRole"][ci] != 0 or charm["hardProcessRoleValid"][ci]:
+                    raise AssertionError(f"event {ev}: merged charm incoming/outgoing role was asserted without exact linkage")
+                for field, ref in (("firstCopyGenPartIdx", "first"), ("genPartIdx", "last")):
+                    idx = charm[field][ci]
+                    if idx not in meta_by_gen:
+                        raise AssertionError(f"event {ev}: charm {ref}-copy missing from metadata")
+                    p4_close(tuple(charm[c][ci] for c in (("firstPx", "firstPy", "firstPz", "firstEnergy") if ref == "first" else ("px", "py", "pz", "energy"))),
+                             tuple(meta[c][meta_by_gen[idx]] for c in ("px", "py", "pz", "energy")), f"event {ev} charm {ref} copy")
+                first_idx = charm["firstCopyGenPartIdx"][ci]
+                last_idx = charm["lastCopyGenPartIdx"][ci]
+                if (charm["firstCopyStatus"][ci] != meta["status"][meta_by_gen[first_idx]] or
+                        charm["firstCopyStatusFlags"][ci] != meta["statusFlags"][meta_by_gen[first_idx]]):
+                    raise AssertionError(f"event {ev}: first-copy charm status/flags mismatch")
+                if (charm["status"][ci] != meta["status"][meta_by_gen[last_idx]] or
+                        charm["lastCopyStatusFlags"][ci] != meta["statusFlags"][meta_by_gen[last_idx]]):
+                    raise AssertionError(f"event {ev}: last-copy charm status/flags mismatch")
+                if not charm_members[ci] or not {charm["firstCopyGenPartIdx"][ci], charm["lastCopyGenPartIdx"][ci]}.issubset(charm_members[ci]):
+                    raise AssertionError(f"event {ev}: charm copy membership table is incomplete")
+                expected_members = {g for g, mrow in meta_by_gen.items()
+                                    if meta["copyChainIdx"][mrow] == meta["copyChainIdx"][meta_by_gen[charm["firstCopyGenPartIdx"][ci]]]}
+                if charm_members[ci] != expected_members:
+                    raise AssertionError(f"event {ev}: charm copy membership rows are incomplete or duplicated")
+                expected_branch, expected_cycle = copy_graph_flags(charm_members[ci], meta, meta_by_gen, mothers, daughters)
+                if bool(charm["copyChainBranching"][ci]) != expected_branch or bool(charm["copyChainCycle"][ci]) != expected_cycle:
+                    raise AssertionError(f"event {ev}: charm branching/cycle flags disagree with saved copy graph")
+                if (expected_branch or expected_cycle) and not charm["copyChainAmbiguous"][ci]:
+                    raise AssertionError(f"event {ev}: branching/cyclic charm copy chain not marked ambiguous")
+                hard_members = {t["GenAssociatedCharmHardCopies"]["genPartIdx"][j] for j in hard_rows_by_charm[ci]}
+                if not hard_members.issubset(charm_members[ci]):
+                    raise AssertionError(f"event {ev}: hard-process charm copy is outside its copy component")
+                derived = set()
+                queue = deque(charm_members[ci])
+                seen = set(charm_members[ci])
+                while queue:
+                    src = queue.popleft()
+                    for dst in daughters[src]:
+                        if dst not in seen:
+                            seen.add(dst)
+                            queue.append(dst)
+                            if dst not in charm_members[ci]:
+                                derived.add(dst)
+                derived_descendants[ci] = derived
+                if charm_descendants[ci] != derived:
+                    raise AssertionError(f"event {ev}: GenCharmRelations descendants disagree with serialized mother/daughter graph")
+                expected_ancestors = set()
+                queue = deque(charm_members[ci])
+                seen = set(charm_members[ci])
+                while queue:
+                    dst = queue.popleft()
+                    for parent in mothers[dst]:
+                        if parent not in seen:
+                            seen.add(parent)
+                            queue.append(parent)
+                            if parent not in charm_members[ci]:
+                                expected_ancestors.add(parent)
+                if charm_ancestors[ci] != expected_ancestors:
+                    raise AssertionError(f"event {ev}: GenCharmRelations ancestors disagree with serialized mother/daughter graph")
+                ancestry_ok = not any(meta["unresolvedMother"][meta_by_gen[x]] for x in charm_members[ci] | expected_ancestors)
+                descendants_ok = not any(meta["unresolvedDaughter"][meta_by_gen[x]] for x in charm_members[ci]) and not any(
+                    meta["unresolvedMother"][meta_by_gen[x]] or meta["unresolvedDaughter"][meta_by_gen[x]] for x in derived)
+                if bool(charm["ancestryValid"][ci]) != ancestry_ok or bool(charm["descendantsValid"][ci]) != descendants_ok:
+                    raise AssertionError(f"event {ev}: charm reference-validity flags disagree with saved graph")
+                if bool(charm["unresolvedReference"][ci]) != (not ancestry_ok or not descendants_ok):
+                    raise AssertionError(f"event {ev}: charm unresolved-reference flag is inconsistent")
+                expected_higgs = {meta["copyChainIdx"][meta_by_gen[x]] for x in expected_ancestors
+                                  if abs(meta["pdgId"][meta_by_gen[x]]) == 25}
+                expected_bottom = {meta["copyChainIdx"][meta_by_gen[x]] for x in expected_ancestors
+                                   if has_bottom_flavor(meta["pdgId"][meta_by_gen[x]])}
+                if len(expected_higgs) != charm["nHiggsAncestors"][ci] or len(expected_bottom) != charm["nBottomAncestors"][ci]:
+                    raise AssertionError(f"event {ev}: charm Higgs/bottom ancestor multiplicities disagree with metadata graph")
+
+            # Hadron copy chains are independent of whether a quark ancestor was found.
+            hadron_members = defaultdict(set)
+            for hi, gi in zip(t["GenCharmHadronCopies"]["genCharmHadronIdx"], t["GenCharmHadronCopies"]["genPartIdx"]):
+                hadron_members[hi].add(gi)
+            if len(t["GenCharmHadronCopies"]["genPartIdx"]) != len(set(zip(t["GenCharmHadronCopies"]["genCharmHadronIdx"],
+                                                                            t["GenCharmHadronCopies"]["genPartIdx"]))):
+                raise AssertionError(f"event {ev}: duplicate charm-hadron copy rows")
+            hadron_gv = defaultdict(set)
+            for hi, gv_idx, source_idx in zip(t["GenCharmHadronGV"]["genCharmHadronIdx"], t["GenCharmHadronGV"]["gvIdx"], t["GenCharmHadronGV"]["gvGenPartIdx"]):
+                hadron_gv[hi].add(gv_idx)
+                if source_idx != gv_source[gv_idx]:
+                    raise AssertionError(f"event {ev}: charm-hadron GV source identity mismatch")
+            if len(t["GenCharmHadronGV"]["gvIdx"]) != len(set(zip(t["GenCharmHadronGV"]["genCharmHadronIdx"],
+                                                                       t["GenCharmHadronGV"]["gvIdx"]))):
+                raise AssertionError(f"event {ev}: duplicate charm-hadron GV associations")
+            for hi in range(n_ch):
+                hadron = t["GenCharmHadron"]
+                hadron_p4 = tuple(hadron[c][hi] for c in ("px", "py", "pz", "energy"))
+                if hadron["p4Valid"][hi] and not all(math.isfinite(x) for x in hadron_p4):
+                    raise AssertionError(f"event {ev}: nonfinite valid charm-hadron p4")
+                if not hadron["p4Valid"][hi] and any(x != MISSING for x in hadron_p4):
+                    raise AssertionError(f"event {ev}: invalid charm-hadron p4 lacks sentinels")
+                if not hadron_members[hi] or not {hadron["firstCopyGenPartIdx"][hi], hadron["lastCopyGenPartIdx"][hi]}.issubset(hadron_members[hi]):
+                    raise AssertionError(f"event {ev}: charm-hadron copy table is incomplete")
+                expected_members = {g for g, mrow in meta_by_gen.items()
+                                    if meta["copyChainIdx"][mrow] == meta["copyChainIdx"][meta_by_gen[hadron["firstCopyGenPartIdx"][hi]]]}
+                if hadron_members[hi] != expected_members:
+                    raise AssertionError(f"event {ev}: charm-hadron copy membership rows are incomplete")
+                expected_branch, expected_cycle = copy_graph_flags(hadron_members[hi], meta, meta_by_gen, mothers, daughters)
+                if bool(hadron["copyChainBranching"][hi]) != expected_branch or bool(hadron["copyChainCycle"][hi]) != expected_cycle:
+                    raise AssertionError(f"event {ev}: charm-hadron branching/cycle flags disagree with saved graph")
+                if (expected_branch or expected_cycle) and not hadron["copyChainAmbiguous"][hi]:
+                    raise AssertionError(f"event {ev}: branching/cyclic hadron copy chain not marked ambiguous")
+                anc, desc = set(), set()
+                seen = set(hadron_members[hi]); queue = deque(hadron_members[hi])
+                while queue:
+                    node = queue.popleft()
+                    for parent in mothers[node]:
+                        if parent not in seen:
+                            seen.add(parent); queue.append(parent)
+                            if parent not in hadron_members[hi]: anc.add(parent)
+                seen = set(hadron_members[hi]); queue = deque(hadron_members[hi])
+                while queue:
+                    node = queue.popleft()
+                    for child in daughters[node]:
+                        if child not in seen:
+                            seen.add(child); queue.append(child)
+                            if child not in hadron_members[hi]: desc.add(child)
+                ancestry_ok = not any(meta["unresolvedMother"][meta_by_gen[x]] for x in hadron_members[hi] | anc)
+                descendants_ok = not any(meta["unresolvedDaughter"][meta_by_gen[x]] for x in hadron_members[hi]) and not any(
+                    meta["unresolvedMother"][meta_by_gen[x]] or meta["unresolvedDaughter"][meta_by_gen[x]] for x in desc)
+                if bool(hadron["ancestryValid"][hi]) != ancestry_ok or bool(hadron["descendantLinksValid"][hi]) != descendants_ok:
+                    raise AssertionError(f"event {ev}: charm-hadron reference-validity flags disagree with saved edges")
+                if bool(hadron["unresolvedReference"][hi]) != (not ancestry_ok or not descendants_ok):
+                    raise AssertionError(f"event {ev}: charm-hadron unresolved-reference flag is inconsistent")
+                exact_gv = set().union(*(gv_rows_by_gen.get(g, set()) for g in hadron_members[hi]))
+                if exact_gv != hadron_gv[hi] or len(exact_gv) != hadron["nGVMatches"][hi]:
+                    raise AssertionError(f"event {ev}: exact charm-hadron to GV association is incomplete")
+                scalar = hadron["gvIdx"][hi]
+                if scalar != (next(iter(exact_gv)) if len(exact_gv) == 1 else -1):
+                    raise AssertionError(f"event {ev}: scalar charm-hadron GV identity is inconsistent")
+                expected_ancestors = {ci for ci in range(n_c) if derived_descendants[ci].intersection(hadron_members[hi])}
+                if len(expected_ancestors) != hadron["nCharmAncestors"][hi] or bool(len(expected_ancestors) > 1) != bool(hadron["multipleCharmAncestors"][hi]):
+                    raise AssertionError(f"event {ev}: charm-hadron ancestor multiplicity mismatch")
+                if bool(hadron["hasCharmQuarkAncestor"][hi]) != bool(expected_ancestors):
+                    raise AssertionError(f"event {ev}: charm-hadron ancestor-presence flag is inconsistent")
+
+            # Reconstruct charm->hadron->GV association completeness from stored ancestry and exact identity tables.
+            expected_ancestry = set()
+            for ci in range(n_c):
+                related = {hi for hi in range(n_ch) if charm_descendants[ci].intersection(hadron_members[hi])}
+                if not related:
+                    expected_ancestry.add((ci, -1, -1, 2))
                     continue
-                charm_idx = t["GenCharmAncestry"]["genCharmIdx"][ai]
-                descendants = {g for c, g, kind in zip(t["GenCharmRelations"]["genCharmIdx"], t["GenCharmRelations"]["genPartIdx"], t["GenCharmRelations"]["relationType"]) if c == charm_idx and kind == 4}
-                endpoints = {t["GenCharmHadron"]["firstCopyGenPartIdx"][hadron_idx], t["GenCharmHadron"]["lastCopyGenPartIdx"][hadron_idx]}
-                if not endpoints.issubset(descendants):
-                    raise AssertionError(f"event {ev}: charm-hadron ancestry row is not represented among charm descendants")
-            for i, link in enumerate(t["GenCharmTrackLink"]["gvDaughterIdx"]):
-                if link < 0 or link >= n_dau or link >= n_track:
-                    raise AssertionError(f"event {ev}: GenCharmTrackLink daughter reference invalid")
-                if t["GenCharmTrackLink"]["trackIdx"][i] < 0 or t["GenCharmTrackLink"]["trackIdx"][i] >= n_graph_tracks:
-                    raise AssertionError(f"event {ev}: GenCharmTrackLink contains an invalid graph-track index")
-                if t["GenCharmTrackLink"]["trackIdx"][i] != b["GVDaughters"]["trkIdx"][link]:
-                    raise AssertionError(f"event {ev}: charm track link differs from existing GV match")
-                if t["GenCharmTrackLink"]["gvIdx"][i] != b["GVDaughters"]["hadronIndex"][link]:
-                    raise AssertionError(f"event {ev}: charm track link GV differs from daughter parent")
-                if t["GenCharmTrackLink"]["genPartIdx"][i] != b["GVDaughters"]["genPartIdx"][link]:
-                    raise AssertionError(f"event {ev}: charm track link generator identity differs from daughter")
-            refs(t["GenCharmTrackLink"]["genCharmIdx"], n_c, "GenCharmTrackLink.genCharmIdx", False)
-            refs(t["GenCharmTrackLink"]["genCharmHadronIdx"], n_ch, "GenCharmTrackLink.genCharmHadronIdx", False)
-            refs(t["GenCharmTrackLink"]["gvIdx"], n_gv, "GenCharmTrackLink.gvIdx", False)
-            refs(t["GenCharmSeedLink"]["genCharmIdx"], n_c, "GenCharmSeedLink.genCharmIdx", False)
-            refs(t["GenCharmSeedLink"]["genCharmHadronIdx"], n_ch, "GenCharmSeedLink.genCharmHadronIdx", False)
-            refs(t["GenCharmSeedLink"]["gvIdx"], n_gv, "GenCharmSeedLink.gvIdx", False)
-            refs(t["GenCharmSeedLink"]["gvDaughterIdx"], n_dau, "GenCharmSeedLink.gvDaughterIdx", False)
-            for i, seed in enumerate(t["GenCharmSeedLink"]["seedIdx"]):
-                if seed < 0 or seed >= n_seed:
-                    raise AssertionError(f"event {ev}: charm seed reference invalid")
-                slot = t["GenCharmSeedLink"]["seedTrackSlot"][i]
-                col = "trk1Idx" if slot == 0 else "trk2Idx" if slot == 1 else None
-                if col is None or b["Seed"][col][seed] != t["GenCharmSeedLink"]["trackIdx"][i]:
-                    raise AssertionError(f"event {ev}: charm seed track slot does not point to linked track")
-            match = t["GenRecoLeptonMatch"]
-            best_h = [i for i, flag in enumerate(b["CtxHiggs"]["isBest"]) if flag]
-            if not summary["recoInputValid"] and (nrows(b["CtxHiggs"]) or nrows(b["CtxZ"]) or nrows(b["CtxLepton"]) or match["recoLeptonIdx"]):
-                raise AssertionError(f"event {ev}: reconstructed association rows exist despite missing reco context")
-            if len(best_h) > 1:
-                raise AssertionError(f"event {ev}: multiple reconstructed best Higgs rows")
-            if best_h:
-                hi = best_h[0]
-                expected_reco = []
+                for hi in related:
+                    if not s["gvInputValid"]:
+                        expected_ancestry.add((ci, hi, -1, 4))
+                    elif not hadron_gv[hi]:
+                        expected_ancestry.add((ci, hi, -1, 1))
+                    else:
+                        status = 3 if len(hadron_gv[hi]) > 1 else 0
+                        for gv_idx in hadron_gv[hi]: expected_ancestry.add((ci, hi, gv_idx, status))
+            actual_ancestry = set(zip(t["GenCharmAncestry"]["genCharmIdx"], t["GenCharmAncestry"]["genCharmHadronIdx"],
+                                      t["GenCharmAncestry"]["gvIdx"], t["GenCharmAncestry"]["associationStatus"]))
+            if expected_ancestry != actual_ancestry or len(actual_ancestry) != len(t["GenCharmAncestry"]["genCharmIdx"]):
+                raise AssertionError(f"event {ev}: charm ancestry rows incomplete/inconsistent")
+
+            # Existing GV daughter matching and track.hadidx convention are distinct and checked separately.
+            expected_track_links = set()
+            for ai, (ci, hi, gv_idx, status) in enumerate(zip(t["GenCharmAncestry"]["genCharmIdx"],
+                                                               t["GenCharmAncestry"]["genCharmHadronIdx"],
+                                                               t["GenCharmAncestry"]["gvIdx"],
+                                                               t["GenCharmAncestry"]["associationStatus"])):
+                if hi < 0 or gv_idx < 0 or not s["gvDaughtersInputValid"] or not s["gvTrackMatchInputValid"]:
+                    continue
+                for di, (daughter_gv, daughter_gen, track_idx) in enumerate(zip(b["GVDaughters"]["hadronIndex"], b["GVDaughters"]["genPartIdx"], b["GVDaughters"]["trkIdx"])):
+                    if daughter_gv == gv_idx and track_idx >= 0:
+                        expected_track_links.add((ci, hi, gv_idx, di, daughter_gen, track_idx))
+            actual_track_links = set(zip(t["GenCharmTrackLink"]["genCharmIdx"], t["GenCharmTrackLink"]["genCharmHadronIdx"],
+                                         t["GenCharmTrackLink"]["gvIdx"], t["GenCharmTrackLink"]["gvDaughterIdx"],
+                                         t["GenCharmTrackLink"]["genPartIdx"], t["GenCharmTrackLink"]["trackIdx"]))
+            if actual_track_links != expected_track_links or len(actual_track_links) != len(t["GenCharmTrackLink"]["genCharmIdx"]):
+                raise AssertionError(f"event {ev}: GenCharmTrackLink differs from exact GV row ancestry plus existing GVDaughters_trkIdx")
+            for i, track_idx in enumerate(t["GenCharmTrackLink"]["trackIdx"]):
+                expected_hadidx = b["track"]["hadidx"][track_idx] if s["trackHadidxInputValid"] and track_idx < n_track else -1
+                if t["GenCharmTrackLink"]["trackHadronIdx"][i] != expected_hadidx:
+                    raise AssertionError(f"event {ev}: track.hadidx truth convention was conflated with GVDaughters_trkIdx")
+
+            expected_seed_links = set()
+            for ci, hi, gv_idx, di, gen_idx, trk_idx in actual_track_links:
+                for si, (t1, t2) in enumerate(zip(b["Seed"]["trk1Idx"], b["Seed"]["trk2Idx"])):
+                    if t1 == trk_idx: expected_seed_links.add((ci, hi, gv_idx, di, trk_idx, si, 0))
+                    if t2 == trk_idx: expected_seed_links.add((ci, hi, gv_idx, di, trk_idx, si, 1))
+            actual_seed_links = set(zip(t["GenCharmSeedLink"]["genCharmIdx"], t["GenCharmSeedLink"]["genCharmHadronIdx"],
+                                        t["GenCharmSeedLink"]["gvIdx"], t["GenCharmSeedLink"]["gvDaughterIdx"],
+                                        t["GenCharmSeedLink"]["trackIdx"], t["GenCharmSeedLink"]["seedIdx"], t["GenCharmSeedLink"]["seedTrackSlot"]))
+            if actual_seed_links != expected_seed_links or len(actual_seed_links) != len(t["GenCharmSeedLink"]["genCharmIdx"]):
+                raise AssertionError(f"event {ev}: GenCharmSeedLink endpoint propagation is incomplete")
+            expected_pairs = set()
+            links_by_track = defaultdict(set)
+            for ci, hi, gv_idx, di, gen_idx, trk_idx in actual_track_links:
+                links_by_track[trk_idx].add((ci, hi, gv_idx))
+            for si, (t1, t2) in enumerate(zip(b["Seed"]["trk1Idx"], b["Seed"]["trk2Idx"])):
+                for key in links_by_track[t1].intersection(links_by_track[t2]):
+                    expected_pairs.add((*key, si, t1, t2))
+            actual_pairs = set(zip(t["GenCharmSeedPair"]["genCharmIdx"], t["GenCharmSeedPair"]["genCharmHadronIdx"],
+                                   t["GenCharmSeedPair"]["gvIdx"], t["GenCharmSeedPair"]["seedIdx"],
+                                   t["GenCharmSeedPair"]["track1Idx"], t["GenCharmSeedPair"]["track2Idx"]))
+            if actual_pairs != expected_pairs or len(actual_pairs) != len(t["GenCharmSeedPair"]["genCharmIdx"]):
+                raise AssertionError(f"event {ev}: both seed endpoints do not map to the same charm-linked GV consistently")
+
+            # LHE is an independent, not exactly cross-linked, hard-process reference.
+            if bool(s["lheInputValid"]) != bool(s["nLHEParticles"] >= 0):
+                raise AssertionError(f"event {ev}: LHE availability/count inconsistent")
+            for i, (status, role) in enumerate(zip(t["GenCharmLHE"]["lheStatus"], t["GenCharmLHE"]["role"])):
+                expected_role = 1 if status == -1 else 2 if status in (1, 2) else 0
+                if role != expected_role:
+                    raise AssertionError(f"event {ev}: LHE incoming/outgoing role inconsistent with ISTUP")
+                refs([t["GenCharmLHE"]["lhePartIdx"][i]], s["nLHEParticles"], "GenCharmLHE.lhePartIdx", False)
+                refs([t["GenCharmLHE"]["mother1LHEIdx"][i], t["GenCharmLHE"]["mother2LHEIdx"][i]],
+                     s["nLHEParticles"], "GenCharmLHE.motherLHEIdx")
+            if not s["lheInputValid"] and nrows(t["GenCharmLHE"]):
+                raise AssertionError(f"event {ev}: LHE charm rows exist without an LHE product")
+
+            # Independently recompute one-to-one matching and its cardinality/cost from saved p4s.
+            matches = t["GenRecoLeptonMatch"]
+            best_rows = [i for i, flag in enumerate(b["CtxHiggs"]["isBest"]) if flag]
+            if len(best_rows) > 1: raise AssertionError(f"event {ev}: more than one reconstructed best Higgs")
+            reco_rows = []
+            if best_rows:
+                hi = best_rows[0]
                 for zi in (b["CtxHiggs"]["z1Idx"][hi], b["CtxHiggs"]["z2Idx"][hi]):
-                    if zi < 0 or zi >= nrows(b["CtxZ"]):
-                        raise AssertionError(f"event {ev}: best Higgs has invalid Z reference")
-                    expected_reco.extend((b["CtxZ"]["lepton1Idx"][zi], b["CtxZ"]["lepton2Idx"][zi]))
-                if len(match["recoLeptonIdx"]) != 4 or set(match["recoLeptonIdx"]) != set(expected_reco):
-                    raise AssertionError(f"event {ev}: reco/gen table does not cover exactly the best Higgs leptons")
-            elif match["recoLeptonIdx"]:
-                raise AssertionError(f"event {ev}: reco/gen matches exist without a best reconstructed Higgs")
-            valid_gen = [g for g, ok in zip(match["genLeptonIdx"], match["matchValid"]) if ok]
-            valid_reco = [r for r, ok in zip(match["recoLeptonIdx"], match["matchValid"]) if ok]
-            if len(valid_gen) != len(set(valid_gen)) or len(valid_reco) != len(set(valid_reco)):
-                raise AssertionError(f"event {ev}: reconstructed-to-generator lepton matching is not one-to-one")
-            for i, ok in enumerate(match["matchValid"]):
-                gi, ri = match["genLeptonIdx"][i], match["recoLeptonIdx"][i]
-                if ok:
-                    if gi < 0 or gi >= n_l or ri < 0 or ri >= nrows(b["CtxLepton"]):
-                        raise AssertionError(f"event {ev}: valid reco-gen lepton match has invalid references")
-                    if match["genPartIdx"][i] != t["GenLepton"]["genPartIdx"][gi] or match["genZIdx"][i] != t["GenLepton"]["zIdx"][gi]:
-                        raise AssertionError(f"event {ev}: reco-gen match source references inconsistent")
-                    if (t["GenLepton"]["pdgId"][gi] != b["CtxLepton"]["pdgId"][ri] or
-                            t["GenLepton"]["charge"][gi] != b["CtxLepton"]["charge"][ri]):
-                        raise AssertionError(f"event {ev}: valid reco-gen match has incompatible flavor/charge")
-                    if not (match["deltaR"][i] >= 0 and match["deltaR"][i] < 0.1 and
-                            match["relativePtDifference"][i] >= 0 and match["relativePtDifference"][i] < 0.5):
-                        raise AssertionError(f"event {ev}: valid geometric match has invalid quality quantities")
-                elif gi != -1 or match["genPartIdx"][i] != -1 or match["genZIdx"][i] != -1:
-                    raise AssertionError(f"event {ev}: unmatched reco lepton lacks -1 references")
-                elif match["deltaR"][i] != -9999 or match["relativePtDifference"][i] != -9999:
-                    raise AssertionError(f"event {ev}: unmatched reco lepton lacks quality sentinels")
-            mask = summary["inputMissingMask"]
-            for bit, name in enumerate(("genInputValid", "recoInputValid", "gvInputValid", "gvDaughtersInputValid", "gvTrackMatchInputValid", "seedInputValid")):
-                if bool(summary[name]) == bool(mask & (1 << bit)):
+                    if zi < 0 or zi >= nrows(b["CtxZ"]): raise AssertionError(f"event {ev}: best Higgs Z reference invalid")
+                    reco_rows.extend((b["CtxZ"]["lepton1Idx"][zi], b["CtxZ"]["lepton2Idx"][zi]))
+            if not s["recoInputValid"] or not reco_rows:
+                if matches["recoLeptonIdx"]: raise AssertionError(f"event {ev}: reco-gen rows exist without valid best reco context")
+            else:
+                if len(matches["recoLeptonIdx"]) != 4 or matches["recoLeptonIdx"] != reco_rows:
+                    raise AssertionError(f"event {ev}: reco-gen rows do not preserve best-Higgs constituent order")
+                edge_options, reco_degree, gen_degree = [], [0] * len(reco_rows), [0] * n_l
+                for ri, reco_idx in enumerate(reco_rows):
+                    options = []
+                    if reco_idx < 0 or reco_idx >= nrows(b["CtxLepton"]) or not b["CtxLepton"]["validP4"][reco_idx]:
+                        edge_options.append(options); continue
+                    rp4 = tuple(b["CtxLepton"][c][reco_idx] for c in ("barePx", "barePy", "barePz", "bareEnergy"))
+                    rpt = math.hypot(rp4[0], rp4[1])
+                    for gi in range(n_l):
+                        if not t["GenLepton"]["nominalMatchEligible"][gi] or t["GenLepton"]["higgsIdx"][gi] < 0:
+                            continue
+                        if (t["GenLepton"]["pdgId"][gi] != b["CtxLepton"]["pdgId"][reco_idx] or
+                                t["GenLepton"]["charge"][gi] != b["CtxLepton"]["charge"][reco_idx]): continue
+                        gp4 = p4(t["GenLepton"], "bare", gi); gpt = math.hypot(gp4[0], gp4[1])
+                        if rpt <= 0 or gpt <= 0: continue
+                        dr = delta_r(rp4, gp4); rel = abs(rpt - gpt) / gpt
+                        if math.isfinite(dr) and math.isfinite(rel) and dr < args.max_delta_r and rel < args.max_relative_pt:
+                            options.append((gi, dr, rel)); reco_degree[ri] += 1; gen_degree[gi] += 1
+                    edge_options.append(options)
+                optimum, max_card, min_cost = solve_optimal(reco_rows, edge_options)
+                actual = tuple(gi if ok else -1 for gi, ok in zip(matches["genLeptonIdx"], matches["matchValid"]))
+                if actual != optimum:
+                    raise AssertionError(f"event {ev}: reco-gen assignment is not max-cardinality/min-cost")
+                if sum(matches["matchValid"]) != max_card:
+                    raise AssertionError(f"event {ev}: reco-gen matching cardinality is suboptimal")
+                actual_cost = sum(matches["deltaR"][i] + 1.e-6 * matches["relativePtDifference"][i]
+                                  for i, ok in enumerate(matches["matchValid"]) if ok)
+                if not math.isclose(actual_cost, min_cost, rel_tol=1.e-8, abs_tol=1.e-10):
+                    raise AssertionError(f"event {ev}: reco-gen assignment cost is not minimal")
+                for i, ok in enumerate(matches["matchValid"]):
+                    gi, ri = matches["genLeptonIdx"][i], matches["recoLeptonIdx"][i]
+                    expected_nreco = max((gen_degree[g] for g, _, _ in edge_options[i]), default=0) if not ok else gen_degree[gi]
+                    if matches["nGenOptions"][i] != reco_degree[i] or matches["nRecoOptions"][i] != expected_nreco:
+                        raise AssertionError(f"event {ev}: matching option counts disagree with independently built graph")
+                    if bool(matches["matchAmbiguous"][i]) != (reco_degree[i] > 1 or expected_nreco > 1):
+                        raise AssertionError(f"event {ev}: matching ambiguity flag disagrees with candidate graph")
+                    if ok:
+                        candidate = next((edge for edge in edge_options[i] if edge[0] == gi), None)
+                        if candidate is None: raise AssertionError(f"event {ev}: matched generator not an admissible edge")
+                        if not math.isclose(matches["deltaR"][i], candidate[1], rel_tol=1.e-5, abs_tol=1.e-6):
+                            raise AssertionError(f"event {ev}: stored reco-gen DeltaR does not recompute")
+                        if not math.isclose(matches["relativePtDifference"][i], candidate[2], rel_tol=1.e-5, abs_tol=1.e-6):
+                            raise AssertionError(f"event {ev}: stored reco-gen relative pT does not recompute")
+                        if matches["genPartIdx"][i] != t["GenLepton"]["genPartIdx"][gi] or matches["genZIdx"][i] != t["GenLepton"]["zIdx"][gi]:
+                            raise AssertionError(f"event {ev}: reco-gen merged source references mismatch")
+                    elif gi != -1 or matches["genPartIdx"][i] != -1 or matches["genZIdx"][i] != -1 or matches["deltaR"][i] != MISSING:
+                        raise AssertionError(f"event {ev}: unmatched reco row has non-sentinel match fields")
+
+            # Missing-input masks and empty-input behavior are checked against the saved contents.
+            valid_fields = ("genInputValid", "recoInputValid", "gvInputValid", "gvDaughtersInputValid",
+                            "gvTrackMatchInputValid", "seedInputValid", "lheInputValid", "trackHadidxInputValid")
+            for bit, name in enumerate(valid_fields):
+                if bool(s[name]) == bool(s["inputMissingMask"] & (1 << bit)):
                     raise AssertionError(f"event {ev}: {name} disagrees with inputMissingMask bit {bit}")
-            if not summary["genInputValid"]:
-                if not (mask & 1) or n_gen or n_h or n_z or n_l or n_c or n_ch:
-                    raise AssertionError(f"event {ev}: missing generator input behavior inconsistent")
-            if not summary["gvInputValid"] and (mask & (1 << 2)) == 0:
-                raise AssertionError(f"event {ev}: missing GV identity bit absent")
-            if not summary["gvTrackMatchInputValid"] and nrows(t["GenCharmTrackLink"]):
-                raise AssertionError(f"event {ev}: track links exist without GV track-match input")
-            if not summary["seedInputValid"] and nrows(t["GenCharmSeedLink"]):
-                raise AssertionError(f"event {ev}: seed links exist without Seed input")
+            if not s["genInputValid"]:
+                if n_gen or any(nrows(t[name]) for name in ("GenHiggs", "GenZ", "GenLepton", "GenAssociatedCharm", "GenCharmHadron", "GenParticleMetadata", "GenParticleRelations")):
+                    raise AssertionError(f"event {ev}: missing merged-gen input did not produce empty generator tables")
+            if not s["gvInputValid"] and nrows(t["GenCharmHadronGV"]):
+                raise AssertionError(f"event {ev}: exact hadron-GV rows exist without GV source identities")
+            if (not s["gvDaughtersInputValid"] or not s["gvTrackMatchInputValid"]) and nrows(t["GenCharmTrackLink"]):
+                raise AssertionError(f"event {ev}: charm track links exist without the required existing match inputs")
+            if not s["seedInputValid"] and (nrows(t["GenCharmSeedLink"]) or nrows(t["GenCharmSeedPair"])):
+                raise AssertionError(f"event {ev}: seed associations exist without Seed input")
+            if not s["trackHadidxInputValid"] and any(x != -1 for x in t["GenCharmTrackLink"]["trackHadronIdx"]):
+                raise AssertionError(f"event {ev}: missing existing track.hadidx input did not retain missing sentinel")
+            if not s["recoInputValid"] and nrows(t["GenRecoLeptonMatch"]):
+                raise AssertionError(f"event {ev}: reco-gen matches exist without reconstructed tables")
             for name in totals:
                 totals[name] += nrows(t[name])
         print(f"Validated {nevents} events")
         for name, count in totals.items():
             print(f"  {name}: {count} rows")
+
+
+def is_hadron_id(pdgid):
+    return 100 <= abs(pdgid) < 1_000_000_000
+
+
+def has_bottom_flavor(pdgid):
+    value = abs(pdgid)
+    if value == 5:
+        return True
+    if value < 100 or value >= 1_000_000_000:
+        return False
+    return (value // 10) % 10 == 5 or (value // 100) % 10 == 5 or (value // 1000) % 10 == 5
+
+
+def copy_graph_flags(members, meta, meta_by_gen, mothers, daughters):
+    indegree = {idx: 0 for idx in members}
+    outdegree = {idx: 0 for idx in members}
+    for src in members:
+        for dst in daughters[src]:
+            if dst in members and meta["pdgId"][meta_by_gen[src]] == meta["pdgId"][meta_by_gen[dst]]:
+                indegree[dst] += 1; outdegree[src] += 1
+    branching = any(v > 1 for v in indegree.values()) or any(v > 1 for v in outdegree.values())
+    queue = deque(i for i in members if indegree[i] == 0)
+    visited = 0
+    while queue:
+        src = queue.popleft(); visited += 1
+        for dst in daughters[src]:
+            if dst in members and meta["pdgId"][meta_by_gen[src]] == meta["pdgId"][meta_by_gen[dst]]:
+                indegree[dst] -= 1
+                if indegree[dst] == 0: queue.append(dst)
+    return branching, visited != len(members)
 
 
 if __name__ == "__main__":
