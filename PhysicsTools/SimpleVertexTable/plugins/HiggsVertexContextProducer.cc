@@ -63,10 +63,15 @@ namespace {
     kFitSuccess = 8
   };
 
-  using TrackIdentity = std::tuple<unsigned int, unsigned int, unsigned int>;
+  // Persistent refs are identified by their event ProductID/key. Embedded PAT
+  // refs can be transient and carry identical default IDs/keys for different
+  // objects, so those use the resolved track object's address instead.
+  using TrackIdentity = std::tuple<unsigned int, unsigned int, unsigned int, unsigned int, std::uintptr_t>;
 
-  TrackIdentity identity(const edm::ProductID& id, unsigned int key) {
-    return std::make_tuple(id.processIndex(), id.productIndex(), key);
+  TrackIdentity identity(const edm::ProductID& id, unsigned int key, const reco::Track* object, bool transient) {
+    if (!transient && id.isValid())
+      return std::make_tuple(0U, id.processIndex(), id.productIndex(), key, std::uintptr_t{0});
+    return std::make_tuple(1U, 0U, 0U, 0U, reinterpret_cast<std::uintptr_t>(object));
   }
 
   bool finiteCovariance(const reco::Vertex::Error& covariance) {
@@ -98,7 +103,7 @@ namespace {
   struct LeptonTrack {
     const reco::Track* track = nullptr;
     reco::TransientTrack transient;
-    TrackIdentity id{0, 0, 0};
+    TrackIdentity id{0, 0, 0, 0, 0};
     bool referenceValid = false;
     bool transientValid = false;
   };
@@ -191,12 +196,15 @@ namespace {
       if (dxyInclusive >= 0. && storeFinite(dxyInclusive, out.dxyErrorInclusive)) out.dxyErrorInclusiveValid = 1;
     }
     const double dzTrackVariance = trackOnlyDzVariance(track, point);
-    if (dzTrackVariance >= 0. && std::isfinite(dzTrackVariance) &&
-        storeFinite(std::sqrt(dzTrackVariance), out.dzTrackError))
+    const bool dzTrackVarianceValid = std::isfinite(dzTrackVariance) && dzTrackVariance >= 0.;
+    if (dzTrackVarianceValid && storeFinite(std::sqrt(dzTrackVariance), out.dzTrackError))
       out.dzTrackErrorValid = 1;
     if (vertexCovarianceValid) {
-      const double dzInclusiveVariance = dzTrackVariance + vertexDzVariance(vertex.covariance(), track);
-      if (dzInclusiveVariance >= 0. && std::isfinite(dzInclusiveVariance) &&
+      const double dzVertexVariance = vertexDzVariance(vertex.covariance(), track);
+      const bool dzVertexVarianceValid = std::isfinite(dzVertexVariance) && dzVertexVariance >= 0.;
+      const double dzInclusiveVariance = dzTrackVariance + dzVertexVariance;
+      if (dzTrackVarianceValid && dzVertexVarianceValid && dzInclusiveVariance >= 0. &&
+          std::isfinite(dzInclusiveVariance) &&
           storeFinite(std::sqrt(dzInclusiveVariance), out.dzErrorInclusive))
         out.dzErrorInclusiveValid = 1;
     }
@@ -247,7 +255,10 @@ namespace {
     const double dz = seedZ - higgsVertex.z();
     const double lxy = std::hypot(dx, dy);
     const double l3d = std::sqrt(dx * dx + dy * dy + dz * dz);
-    if (!storeFinite(lxy, out.lxy) || !storeFinite(l3d, out.l3d)) return out;
+    float serializedLxy = kInvalid, serializedL3d = kInvalid;
+    if (!storeFinite(lxy, serializedLxy) || !storeFinite(l3d, serializedL3d)) return out;
+    out.lxy = serializedLxy;
+    out.l3d = serializedL3d;
     out.positionValid = 1;
 
     if (seedCovarianceValid && higgsCovarianceValid && lxy > 0. && l3d > 0.) {
@@ -265,10 +276,18 @@ namespace {
                            uz3 * uz3 * (seedCovariance(2, 2) + hcov(2, 2));
       const double eXY = varXY >= 0. ? std::sqrt(varXY) : -1.;
       const double e3D = var3D >= 0. ? std::sqrt(var3D) : -1.;
-      if (eXY > 0. && storeFinite(eXY, out.lxyError) && storeFinite(lxy / eXY, out.lxySignificance))
+      float serializedEXY = kInvalid, serializedSigXY = kInvalid;
+      if (eXY > 0. && storeFinite(eXY, serializedEXY) && storeFinite(lxy / eXY, serializedSigXY)) {
+        out.lxyError = serializedEXY;
+        out.lxySignificance = serializedSigXY;
         out.lxyErrorValid = 1;
-      if (e3D > 0. && storeFinite(e3D, out.l3dError) && storeFinite(l3d / e3D, out.l3dSignificance))
+      }
+      float serializedE3D = kInvalid, serializedSig3D = kInvalid;
+      if (e3D > 0. && storeFinite(e3D, serializedE3D) && storeFinite(l3d / e3D, serializedSig3D)) {
+        out.l3dError = serializedE3D;
+        out.l3dSignificance = serializedSig3D;
         out.l3dErrorValid = 1;
+      }
       out.uncertaintyValid = out.lxyErrorValid && out.l3dErrorValid;
     }
 
@@ -417,15 +436,18 @@ private:
                 const auto ref = (*muons)[key].muonBestTrack();
                 if (ref.isNonnull() && ref.isAvailable()) {
                   leptonTracks[i].track = ref.get();
-                  leptonTracks[i].id = identity(ref.id(), ref.key());
+                  leptonTracks[i].id = identity(ref.id(), ref.key(), ref.get(), ref.isTransient());
                   leptonTracks[i].referenceValid = true;
+                  // CMSSW_15_1_X provides build(const TrackRef&) and
+                  // build(const GsfTrackRef&); both produce TransientTracks
+                  // accepted by KalmanVertexFitter::vertex(vector<TransientTrack>).
                   leptonTracks[i].transient = setup.getData(transientTrackBuilderToken_).build(ref);
                 }
               } else {
                 const auto ref = (*electrons)[key].gsfTrack();
                 if (ref.isNonnull() && ref.isAvailable()) {
                   leptonTracks[i].track = ref.get();
-                  leptonTracks[i].id = identity(ref.id(), ref.key());
+                  leptonTracks[i].id = identity(ref.id(), ref.key(), ref.get(), ref.isTransient());
                   leptonTracks[i].referenceValid = true;
                   leptonTracks[i].transient = setup.getData(transientTrackBuilderToken_).build(ref);
                 }
@@ -492,7 +514,13 @@ private:
                   if (covarianceFinite) {
                     for (size_t i = 0; i < fit.covariance.size(); ++i)
                       fit.covariance[i] = static_cast<float>(covarianceValues[i]);
-                    fit.covarianceValid = positiveSemidefinite(fittedCovariance);
+                    reco::Vertex::Error serializedCovariance;
+                    serializedCovariance(0, 0) = fit.covariance[0]; serializedCovariance(0, 1) = fit.covariance[1];
+                    serializedCovariance(0, 2) = fit.covariance[2]; serializedCovariance(1, 0) = fit.covariance[1];
+                    serializedCovariance(1, 1) = fit.covariance[3]; serializedCovariance(1, 2) = fit.covariance[4];
+                    serializedCovariance(2, 0) = fit.covariance[2]; serializedCovariance(2, 1) = fit.covariance[4];
+                    serializedCovariance(2, 2) = fit.covariance[5];
+                    fit.covarianceValid = positiveSemidefinite(serializedCovariance);
                   }
                   const int ndofInt = static_cast<int>(std::lround(ndof));
                   if (ndofInt > 0 && std::abs(ndof - ndofInt) < 1.e-6) {
@@ -528,15 +556,23 @@ private:
       constituentSet.insert(fit.leptonIdx.begin(), fit.leptonIdx.end());
     std::map<int, std::set<int>> unambiguousLeptonsByTrack;
     std::map<int, std::set<int>> ambiguousLeptonsByTrack;
+    std::map<int, std::set<int>> collidingLeptonsByTrack;
     if (leptonLinks.isValid() && tracks.isValid() && bestHiggsFound) {
       const auto linkLepton = leptonLinks->columnData<int>(leptonLinks->columnIndex("ctxLeptonIdx"));
       const auto linkTrack = leptonLinks->columnData<int>(leptonLinks->columnIndex("filteredTrackIdx"));
+      const auto linkMultiplicity = leptonLinks->columnData<int>(leptonLinks->columnIndex("nLeptonsOnFilteredTrack"));
       const auto linkExact = leptonLinks->columnData<int>(leptonLinks->columnIndex("exactMatchValid"));
       const auto linkAmbiguous = leptonLinks->columnData<int>(leptonLinks->columnIndex("isAmbiguous"));
+      const auto linkTrackMappingValid = leptonLinks->columnData<int>(leptonLinks->columnIndex("trackMappingValid"));
+      const auto linkFilteredMappingValid = leptonLinks->columnData<int>(leptonLinks->columnIndex("filteredMappingValid"));
       for (size_t row = 0; row < leptonLinks->size(); ++row) {
         const int li = linkLepton[row], ti = linkTrack[row];
         if (!linkExact[row] || ti < 0 || static_cast<size_t>(ti) >= tracks->size() || !constituentSet.count(li)) continue;
-        (linkAmbiguous[row] ? ambiguousLeptonsByTrack : unambiguousLeptonsByTrack)[ti].insert(li);
+        if (linkAmbiguous[row]) ambiguousLeptonsByTrack[ti].insert(li);
+        if (linkMultiplicity[row] > 1) collidingLeptonsByTrack[ti].insert(li);
+        if (!linkAmbiguous[row] && linkTrackMappingValid[row] && linkFilteredMappingValid[row] &&
+            linkMultiplicity[row] == 1)
+          unambiguousLeptonsByTrack[ti].insert(li);
       }
     }
     const bool overlapInputsValid = bestHiggsFound && constituentSet.size() == 4 && leptonLinks.isValid() && tracks.isValid();
@@ -548,7 +584,8 @@ private:
     std::vector<int> trackDxyValidOut, trackDzValidOut, trackDxyTrackErrorValidOut, trackDxyInclusiveErrorValidOut;
     std::vector<int> trackDzTrackErrorValidOut, trackDzInclusiveErrorValidOut;
     std::vector<int> trackIP3DValidOut, trackIP3DTrackErrorValidOut, trackIP3DInclusiveErrorValidOut, trackIP3DSigValidOut;
-    std::vector<int> trackOverlapValidOut, trackOverlapOut, trackOverlapAmbiguousOut, trackConstituentMultiplicityOut;
+    std::vector<int> trackOverlapValidOut, trackOverlapOut, trackOverlapAmbiguousOut, trackOverlapCollisionOut;
+    std::vector<int> trackConstituentMultiplicityOut;
     const size_t nTracks = tracks.isValid() ? tracks->size() : 0;
     for (size_t i = 0; i < nTracks; ++i) {
       ImpactGeometry geometry;
@@ -574,8 +611,10 @@ private:
       trackOverlapValidOut.push_back(overlapInputsValid);
       const bool hasExactOverlap = unambiguousLeptonsByTrack.count(static_cast<int>(i));
       const bool hasAmbiguousOverlap = ambiguousLeptonsByTrack.count(static_cast<int>(i));
+      const bool hasCollision = collidingLeptonsByTrack.count(static_cast<int>(i));
       trackOverlapOut.push_back(hasExactOverlap);
       trackOverlapAmbiguousOut.push_back(hasAmbiguousOverlap);
+      trackOverlapCollisionOut.push_back(hasCollision);
       trackConstituentMultiplicityOut.push_back(hasExactOverlap ?
           static_cast<int>(unambiguousLeptonsByTrack[static_cast<int>(i)].size()) : 0);
     }
@@ -585,8 +624,8 @@ private:
     std::vector<int> seedCos2DValidOut, seedCos3DValidOut;
     std::vector<float> seedLxyOut, seedLxyErrorOut, seedLxySigOut, seedL3DOut, seedL3DErrorOut, seedL3DSigOut;
     std::vector<float> seedCos2DOut, seedCos3DOut;
-    std::vector<int> seedOverlapValidOut, seedHasOverlapOut, seedHasAmbiguousOverlapOut;
-    std::vector<int> seedOverlapMaskOut, seedAmbiguousMaskOut;
+    std::vector<int> seedOverlapValidOut, seedHasOverlapOut, seedHasAmbiguousOverlapOut, seedHasCollisionOut;
+    std::vector<int> seedOverlapMaskOut, seedAmbiguousMaskOut, seedCollisionMaskOut;
     const size_t nSeeds = seeds.isValid() ? seeds->size() : 0;
     for (size_t i = 0; i < nSeeds; ++i) {
       const auto rank = seeds->columnData<int>(seeds->columnIndex("rank"));
@@ -618,7 +657,7 @@ private:
         geometry = seedGeometry(vx[i], vy[i], vz[i], seedCovariance, seedCovarianceIsValid,
                                 pt[i], eta[i], phi[i], fitVertex, fit.covarianceValid);
       }
-      int overlapMask = 0, ambiguousMask = 0;
+      int overlapMask = 0, ambiguousMask = 0, collisionMask = 0;
       bool seedTrackRefsValid = tracks.isValid();
       for (int sub = 0; sub < 2; ++sub) {
         const int trackIdx = sub == 0 ? trk1[i] : trk2[i];
@@ -628,6 +667,7 @@ private:
         }
         if (trackOverlapOut[trackIdx]) overlapMask |= 1 << sub;
         if (trackOverlapAmbiguousOut[trackIdx]) ambiguousMask |= 1 << sub;
+        if (trackOverlapCollisionOut[trackIdx]) collisionMask |= 1 << sub;
       }
       seedIdxOut.push_back(static_cast<int>(i)); seedRankOut.push_back(rank[i]);
       seedHiggsIdxOut.push_back(fit.higgsIdx);
@@ -640,7 +680,8 @@ private:
       seedCos2DOut.push_back(geometry.cosPointing2D); seedCos3DOut.push_back(geometry.cosPointing3D);
       seedOverlapValidOut.push_back(overlapInputsValid && seedTrackRefsValid); seedHasOverlapOut.push_back(overlapMask != 0);
       seedHasAmbiguousOverlapOut.push_back(ambiguousMask != 0); seedOverlapMaskOut.push_back(overlapMask);
-      seedAmbiguousMaskOut.push_back(ambiguousMask);
+      seedAmbiguousMaskOut.push_back(ambiguousMask); seedCollisionMaskOut.push_back(collisionMask);
+      seedHasCollisionOut.push_back(collisionMask != 0);
     }
 
     auto vertexTable = std::make_unique<nanoaod::FlatTable>(1, "CtxHiggsVertex", true);
@@ -695,7 +736,8 @@ private:
     ADD_TRACK(int, "higgsOverlapValid", trackOverlapValidOut, "Best Higgs and exact Phase C link inputs are available");
     ADD_TRACK(int, "isHiggsLeptonTrack", trackOverlapOut, "Unique exact Phase C link to one of the four best-Higgs leptons");
     ADD_TRACK(int, "higgsOverlapAmbiguous", trackOverlapAmbiguousOut, "An ambiguous exact Phase C constituent link also identifies this track");
-    ADD_TRACK(int, "nHiggsLeptonMatches", trackConstituentMultiplicityOut, "Distinct unambiguous best-Higgs lepton rows linked to this track");
+    ADD_TRACK(int, "higgsOverlapCollision", trackOverlapCollisionOut, "More than one distinct exact-matched lepton maps to this filtered track");
+    ADD_TRACK(int, "nHiggsLeptonMatches", trackConstituentMultiplicityOut, "Distinct best-Higgs lepton rows passing all conservative Phase C.1 overlap requirements");
 #undef ADD_TRACK
     event.put(std::move(trackTable), "CtxTrackHiggs");
 
@@ -723,8 +765,10 @@ private:
     ADD_SEED(int, "higgsOverlapValid", seedOverlapValidOut, "Best-Higgs constituent classification inputs are available");
     ADD_SEED(int, "hasHiggsLeptonTrack", seedHasOverlapOut, "Either existing seed track is a unique exact Higgs-lepton track");
     ADD_SEED(int, "hasAmbiguousHiggsLeptonOverlap", seedHasAmbiguousOverlapOut, "Either seed track has an ambiguous constituent link");
+    ADD_SEED(int, "hasHiggsLeptonCollision", seedHasCollisionOut, "Either seed track has a filtered-track collision with a best-Higgs lepton");
     ADD_SEED(int, "higgsLeptonTrackMask", seedOverlapMaskOut, "Bit 0/1: trk1/trk2 has a unique exact Higgs-lepton link");
     ADD_SEED(int, "ambiguousHiggsLeptonMask", seedAmbiguousMaskOut, "Bit 0/1: trk1/trk2 has an ambiguous Higgs-lepton link");
+    ADD_SEED(int, "higgsLeptonCollisionMask", seedCollisionMaskOut, "Bit 0/1: trk1/trk2 has a mapped multi-lepton collision");
 #undef ADD_SEED
     event.put(std::move(seedTable), "CtxSeedHiggs");
   }

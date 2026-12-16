@@ -9,8 +9,10 @@ import numpy as np
 import uproot
 
 MISSING = -9999.0
-ATOL = 3e-4
-RTOL = 3e-4
+# Distances and uncertainties are in cm. 1e-7 cm is 0.001 micron and is
+# approximately the float serialization scale for O(1 cm) coordinates.
+ATOL = 1e-7
+RTOL = 2e-5
 
 
 def read_table(tree, table, columns):
@@ -85,7 +87,7 @@ def validate_file(path):
         higgs = read_table(tree, "CtxHiggs", "z1Idx z2Idx isBest")
         tracks = read_table(
             tree, "CtxTrackHiggs",
-            "trackIdx higgsVertexValid dxy dz dxyValid dzValid dxyTrackError dxyErrorInclusive dzTrackError dzErrorInclusive dxyTrackErrorValid dxyErrorInclusiveValid dzTrackErrorValid dzErrorInclusiveValid ip3d ip3dTrackError ip3dErrorInclusive ip3dSignificance ip3dValid ip3dTrackErrorValid ip3dErrorInclusiveValid ip3dSignificanceValid higgsOverlapValid isHiggsLeptonTrack higgsOverlapAmbiguous nHiggsLeptonMatches",
+            "trackIdx higgsVertexValid dxy dz dxyValid dzValid dxyTrackError dxyErrorInclusive dzTrackError dzErrorInclusive dxyTrackErrorValid dxyErrorInclusiveValid dzTrackErrorValid dzErrorInclusiveValid ip3d ip3dTrackError ip3dErrorInclusive ip3dSignificance ip3dValid ip3dTrackErrorValid ip3dErrorInclusiveValid ip3dSignificanceValid higgsOverlapValid isHiggsLeptonTrack higgsOverlapAmbiguous higgsOverlapCollision nHiggsLeptonMatches",
         )
         seeds = read_table(
             tree, "Seed",
@@ -93,11 +95,11 @@ def validate_file(path):
         )
         seed_geometry = read_table(
             tree, "CtxSeedHiggs",
-            "seedIdx rank higgsIdx trk1Idx trk2Idx positionValid uncertaintyValid lxyErrorValid l3dErrorValid lxy lxyError lxySignificance l3d l3dError l3dSignificance cosPointing2D cosPointing3D cosPointing2DValid cosPointing3DValid higgsOverlapValid hasHiggsLeptonTrack hasAmbiguousHiggsLeptonOverlap higgsLeptonTrackMask ambiguousHiggsLeptonMask",
+            "seedIdx rank higgsIdx trk1Idx trk2Idx positionValid uncertaintyValid lxyErrorValid l3dErrorValid lxy lxyError lxySignificance l3d l3dError l3dSignificance cosPointing2D cosPointing3D cosPointing2DValid cosPointing3DValid higgsOverlapValid hasHiggsLeptonTrack hasAmbiguousHiggsLeptonOverlap hasHiggsLeptonCollision higgsLeptonTrackMask ambiguousHiggsLeptonMask higgsLeptonCollisionMask",
         )
         links = read_table(
             tree, "CtxLeptonTrackLink",
-            "ctxLeptonIdx filteredTrackIdx exactMatchValid isAmbiguous",
+            "ctxLeptonIdx filteredTrackIdx exactMatchValid isAmbiguous trackMappingValid filteredMappingValid nLeptonsOnFilteredTrack",
         )
         graph_tracks = read_table(tree, "track", "pt")
 
@@ -169,8 +171,14 @@ def validate_file(path):
                 if any(not is_value(v[name]) for name in ("x", "y", "z", "chi2", "ndof")) or v["chi2"] < 0. or v["ndof"] <= 0.:
                     raise AssertionError(f"Successful fit has invalid position/quality in event {event}")
                 matrix = covariance(v, "")
-                if v["covarianceValid"] and not covariance_psd(matrix):
-                    raise AssertionError(f"Covariance marked valid but not PSD in event {event}")
+                serialized_cov_values = [v[name] for name in ("covXX", "covXY", "covXZ", "covYY", "covYZ", "covZZ")]
+                if any(value == MISSING for value in serialized_cov_values) and not all(
+                        value == MISSING for value in serialized_cov_values):
+                    raise AssertionError(f"Serialized covariance is only partially missing in event {event}")
+                serialized_cov_finite = all(math.isfinite(value) and value != MISSING for value in serialized_cov_values)
+                serialized_cov_valid = serialized_cov_finite and covariance_psd(matrix)
+                if bool(v["covarianceValid"]) != serialized_cov_valid:
+                    raise AssertionError(f"Serialized covariance validity disagrees with producer in event {event}")
                 if v["probabilityValid"] and not (0. <= v["probability"] <= 1.):
                     raise AssertionError(f"Invalid fit probability in event {event}")
                 if not v["probabilityValid"] and v["probability"] != MISSING:
@@ -180,6 +188,8 @@ def validate_file(path):
                     raise AssertionError(f"Invalid fit has success validity flags in event {event}")
                 if any(v[name] != MISSING for name in ("x", "y", "z", "chi2", "ndof", "probability")):
                     raise AssertionError(f"Invalid fit lacks numeric sentinels in event {event}")
+                if any(v[name] != MISSING for name in ("covXX", "covXY", "covXZ", "covYY", "covYZ", "covZZ")):
+                    raise AssertionError(f"Invalid fit lacks covariance sentinels in event {event}")
                 if any(tracks[name][event][i] for name in
                        ("dxyValid", "dzValid", "dxyTrackErrorValid", "dxyErrorInclusiveValid",
                         "dzTrackErrorValid", "dzErrorInclusiveValid", "ip3dValid", "ip3dTrackErrorValid",
@@ -224,7 +234,7 @@ def validate_file(path):
             if best_idx >= 0:
                 constituents = {v[f"lepton{i}Idx"] for i in range(4)}
                 constituents.discard(-1)
-            unique_by_track, ambiguous_by_track = {}, {}
+            mapped_leptons_by_track, unique_by_track, ambiguous_by_track, collision_by_track = {}, {}, {}, {}
             for row, li in enumerate(links["ctxLeptonIdx"][event]):
                 track_idx = links["filteredTrackIdx"][event][row]
                 if not 0 <= li < nleptons:
@@ -233,10 +243,28 @@ def validate_file(path):
                     raise AssertionError(f"Phase C link has out-of-range filtered track in event {event}, link row {row}")
                 if track_idx < -1:
                     raise AssertionError(f"Phase C link has invalid negative filtered track in event {event}, link row {row}")
-                if not links["exactMatchValid"][event][row] or track_idx < 0 or li not in constituents:
+                exact = bool(links["exactMatchValid"][event][row])
+                if exact and track_idx >= 0:
+                    mapped_leptons_by_track.setdefault(track_idx, set()).add(li)
+                if not exact or track_idx < 0 or li not in constituents:
                     continue
-                target = ambiguous_by_track if links["isAmbiguous"][event][row] else unique_by_track
-                target.setdefault(track_idx, set()).add(li)
+                multiplicity = int(links["nLeptonsOnFilteredTrack"][event][row])
+                if bool(links["isAmbiguous"][event][row]):
+                    ambiguous_by_track.setdefault(track_idx, set()).add(li)
+                if multiplicity > 1:
+                    collision_by_track.setdefault(track_idx, set()).add(li)
+                conservative_match = (
+                    not bool(links["isAmbiguous"][event][row]) and
+                    bool(links["trackMappingValid"][event][row]) and
+                    bool(links["filteredMappingValid"][event][row]) and
+                    multiplicity == 1
+                )
+                if conservative_match:
+                    unique_by_track.setdefault(track_idx, set()).add(li)
+            for row, track_idx in enumerate(links["filteredTrackIdx"][event]):
+                expected_multiplicity = len(mapped_leptons_by_track.get(track_idx, set())) if track_idx >= 0 and links["exactMatchValid"][event][row] else 0
+                if links["nLeptonsOnFilteredTrack"][event][row] != expected_multiplicity:
+                    raise AssertionError(f"Phase C.1 filtered-track multiplicity mismatch in event {event}, link row {row}")
             overlap_inputs_available = (int(v["missingInputMask"]) & ((1 << 5) | (1 << 6))) == 0
             overlap_valid_expected = (v["higgsIdx"] >= 0 and len(constituents) == 4 and
                                      overlap_inputs_available)
@@ -246,10 +274,13 @@ def validate_file(path):
                 track_idx = row
                 expected_unique = unique_by_track.get(track_idx, set())
                 expected_ambiguous = ambiguous_by_track.get(track_idx, set())
+                expected_collision = collision_by_track.get(track_idx, set())
                 if bool(tracks["isHiggsLeptonTrack"][event][row]) != bool(expected_unique):
                     raise AssertionError(f"Exact Higgs-lepton overlap mismatch in event {event}, row {row}")
                 if bool(tracks["higgsOverlapAmbiguous"][event][row]) != bool(expected_ambiguous):
                     raise AssertionError(f"Ambiguous Higgs-lepton overlap mismatch in event {event}, row {row}")
+                if bool(tracks["higgsOverlapCollision"][event][row]) != bool(expected_collision):
+                    raise AssertionError(f"Higgs-lepton collision diagnostic mismatch in event {event}, row {row}")
                 if tracks["nHiggsLeptonMatches"][event][row] != len(expected_unique):
                     raise AssertionError(f"Higgs-lepton multiplicity mismatch in event {event}, row {row}")
 
@@ -274,21 +305,32 @@ def validate_file(path):
                     raise AssertionError(f"Seed overlap validity mismatch in event {event}, row {row}")
                 expected_mask = 0
                 expected_ambiguous_mask = 0
+                expected_collision_mask = 0
                 if refs_valid:
                     for slot, idx in enumerate(trk_indices):
                         if tracks["isHiggsLeptonTrack"][event][idx]:
                             expected_mask |= 1 << slot
                         if tracks["higgsOverlapAmbiguous"][event][idx]:
                             expected_ambiguous_mask |= 1 << slot
+                        if tracks["higgsOverlapCollision"][event][idx]:
+                            expected_collision_mask |= 1 << slot
                 if seed_geometry["higgsLeptonTrackMask"][event][row] != expected_mask:
                     raise AssertionError(f"Seed exact-overlap mask mismatch in event {event}, row {row}")
                 if seed_geometry["ambiguousHiggsLeptonMask"][event][row] != expected_ambiguous_mask:
                     raise AssertionError(f"Seed ambiguous-overlap mask mismatch in event {event}, row {row}")
+                if seed_geometry["higgsLeptonCollisionMask"][event][row] != expected_collision_mask:
+                    raise AssertionError(f"Seed collision mask mismatch in event {event}, row {row}")
                 if bool(seed_geometry["hasHiggsLeptonTrack"][event][row]) != bool(expected_mask):
                     raise AssertionError(f"Seed overlap flag mismatch in event {event}, row {row}")
                 if bool(seed_geometry["hasAmbiguousHiggsLeptonOverlap"][event][row]) != bool(expected_ambiguous_mask):
                     raise AssertionError(f"Seed ambiguous-overlap flag mismatch in event {event}, row {row}")
+                if bool(seed_geometry["hasHiggsLeptonCollision"][event][row]) != bool(expected_collision_mask):
+                    raise AssertionError(f"Seed collision flag mismatch in event {event}, row {row}")
                 if not position_expected:
+                    if any(seed_geometry[name][event][row] for name in
+                           ("uncertaintyValid", "lxyErrorValid", "l3dErrorValid",
+                            "cosPointing2DValid", "cosPointing3DValid")):
+                        raise AssertionError(f"Invalid seed position has valid derived geometry in event {event}, row {row}")
                     for col in ("lxy", "lxyError", "lxySignificance", "l3d", "l3dError", "l3dSignificance", "cosPointing2D", "cosPointing3D"):
                         if seed_geometry[col][event][row] != MISSING:
                             raise AssertionError(f"Invalid seed geometry lacks {col} sentinel in event {event}, row {row}")

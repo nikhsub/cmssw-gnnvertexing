@@ -25,10 +25,29 @@ The fit uses the original PAT lepton references retained in `CtxLepton`:
   fallback to an inner track when the selected best track is unavailable.
 
 The `TransientTrackBuilder` creates transient tracks from those original
-references. A `KalmanVertexFitter(false)` fits the four tracks without
+references. For CMSSW_15_1_X revision
+`6580d0cd5b683e254d03cc215547fae57649f0fc`,
+`TrackingTools/TransientTrack/interface/TransientTrackBuilder.h` and
+`TrackingTools/TransientTrack/src/TransientTrackBuilder.cc` provide the
+`build(const reco::TrackRef&)` and `build(const reco::GsfTrackRef&)` overloads;
+the implementation constructs regular and GSF `TransientTrack` objects from
+those refs. `RecoVertex/KalmanVertexFit/interface/KalmanVertexFitter.h` accepts
+`std::vector<reco::TransientTrack>` directly. The producer checks each result's
+`isValid()` before passing it to the fitter. These source/API checks establish
+the supported construction path; the embedded-reference path still needs an
+event-level run in the target release to confirm runtime validity and fit rate.
+A `KalmanVertexFitter(false)` fits the four tracks without
 smoothing, a primary-vertex constraint, or a Higgs-mass constraint. Filtered
 graph tracks are never substituted into this fit. The fit is attempted only
 with four valid, distinct original track references.
+
+Duplicate detection uses ProductID/key only for persistent refs. For transient
+refs, it compares the resolved track-object address within the current event;
+default transient ProductID/key values are not treated as identities. This
+does not identify the same physical track when two PAT objects contain separate
+embedded copies of it. Such shared underlying tracks can remain undetected
+unless persistent provenance is available, and the fit status only diagnoses
+the reference/object identities observable by this producer.
 
 `CtxHiggsVertex.fitStatus` codes are 0 missing essential input, 1 no best
 Higgs candidate, 2 invalid Higgs/Z/lepton references, 3 missing original
@@ -44,7 +63,9 @@ All missing integer references use `-1`; missing float values use `-9999`.
 The symmetric position covariance is stored by its six independent entries
 `covXX`, `covXY`, `covXZ`, `covYY`, `covYZ`, and `covZZ` in cm². `fitValid`
 describes finite fit position and quality; `covarianceValid` separately says
-the serialized covariance is finite and positive semidefinite. `probability`
+the six serialized float covariance entries are finite and positive
+semidefinite using the same principal-minor tolerance as the validator.
+`probability`
 has its own `probabilityValid` flag.
 
 ## `CtxTrackHiggs`
@@ -75,12 +96,16 @@ are correlated with the fit and must **not** be interpreted as unbiased or
 independent measurements. Seed-fit tracks can also overlap the Higgs-fit
 tracks. The output does not estimate these cross-correlations.
 
-The exact overlap flag is conservative: a row is `isHiggsLeptonTrack=1` only
-when a Phase C `exactMatchValid` link to one of the four Higgs leptons reaches
-that filtered-track row and the Phase C link is not ambiguous. Ambiguous
-constituent links are exposed separately as `higgsOverlapAmbiguous`; they do
-not set the exact flag. `nHiggsLeptonMatches` counts distinct unambiguous
-constituent lepton rows. These flags do not veto or remove tracks.
+The exact overlap flag follows the full Phase C.1 conservative rule. A row is
+`isHiggsLeptonTrack=1` only when its link has `exactMatchValid=1`,
+`isAmbiguous=0`, `trackMappingValid=1`, `filteredMappingValid=1`, a
+nonnegative `filteredTrackIdx`, and `nLeptonsOnFilteredTrack==1`. Ambiguous
+constituent links are exposed as `higgsOverlapAmbiguous`; mapped filtered-track
+collisions are exposed separately as `higgsOverlapCollision`. Neither
+diagnostic promotes a row to an exact overlap. `nHiggsLeptonMatches` counts
+distinct constituent rows that pass every conservative requirement. The seed
+table carries corresponding ambiguity and collision masks. These flags do not
+veto or remove tracks.
 
 ## `CtxSeedHiggs`
 
@@ -95,10 +120,11 @@ these uncertainties are approximate independent-covariance propagation, not
 unbiased correlated measurements. Position and cosine validity are distinct
 from covariance-dependent uncertainty validity.
 
-`higgsLeptonTrackMask` and `ambiguousHiggsLeptonMask` use bit 0 for `trk1Idx`
-and bit 1 for `trk2Idx`. `hasHiggsLeptonTrack` is the OR of the conservative
-exact overlap flags; `hasAmbiguousHiggsLeptonOverlap` reports possible overlap
-from Phase C ambiguous links.
+`higgsLeptonTrackMask`, `ambiguousHiggsLeptonMask`, and
+`higgsLeptonCollisionMask` use bit 0 for `trk1Idx` and bit 1 for `trk2Idx`.
+`hasHiggsLeptonTrack` is the OR of the conservative exact overlap flags;
+`hasAmbiguousHiggsLeptonOverlap` and `hasHiggsLeptonCollision` retain the
+respective diagnostics.
 
 ## Validation
 
@@ -116,9 +142,11 @@ python3 PhysicsTools/SimpleVertexTable/test/validate_higgs_vertex_context.py pha
 
 Repeat with HZZb 4FS MiniAODv2 and a different output file. The validator
 checks status/validity conventions, four-lepton source and Z references,
-fit covariance consistency, track and seed row alignment, overlap derivation,
-seed references, displacement/cosine numerics, and covariance-propagated seed
-errors. No event filter is added, so events without a best Higgs candidate
+serialized fit covariance consistency, track and seed row alignment, the full
+Phase C.1 overlap rule and ambiguity/collision diagnostics, seed references,
+displacement/cosine numerics, and covariance-propagated seed errors. Distance
+closure uses a `1e-7 cm` absolute tolerance (0.001 micron), with relative
+tolerance for scale. No event filter is added, so events without a best Higgs candidate
 remain in the output with invalid geometry flags and sentinels.
 
 Compilation and physics validation still require running the commands above
