@@ -57,6 +57,13 @@ namespace {
     return id >= 100 && id < 1000000000;
   }
 
+  // HepMC/GenParticle status 4 denotes an incoming beam particle. Beam
+  // protons can occur in the stored production ancestry of every final-state
+  // photon, but are not hadron-decay parents for photon dressing.
+  bool isIncomingBeamParticle(const reco::GenParticle& particle) {
+    return particle.status() == 4;
+  }
+
   bool finiteP4(const reco::Candidate::LorentzVector& p4) {
     return std::isfinite(p4.px()) && std::isfinite(p4.py()) && std::isfinite(p4.pz()) && std::isfinite(p4.energy());
   }
@@ -303,7 +310,12 @@ namespace {
   struct CharmHadronGVRow { int hadron = -1, gv = -1, sourceGenPartIdx = -1; };
   struct CharmHadronCopyRow { int hadron = -1, gen = -1; };
   struct CharmSeedPairRow { int charm = -1, hadron = -1, gv = -1, seed = -1, track1 = -1, track2 = -1; };
-  struct PhotonDressingRow { int gen = -1, z = -1, lepton = -1, nOptions = 0, nZOptions = 0, hadronDecay = 0, nominalAssigned = 0; float dr = kMissing; };
+  struct PhotonDressingRow {
+    int gen = -1, z = -1, lepton = -1, nOptions = 0, nZOptions = 0;
+    int nHadronAncestors = 0, nBeamAncestors = 0, hadronDecay = 0;
+    int ancestryValid = 0, ancestryAmbiguous = 0, nominalAssigned = 0;
+    float dr = kMissing;
+  };
   struct GenMetaRow {
     int gen = -1, pdgId = 0, status = 0, flags = 0, copyChainIdx = -1;
     int nMothers = 0, nDaughters = 0, unresolvedMother = 0, unresolvedDaughter = 0, p4Valid = 0, vertexValid = 0;
@@ -550,14 +562,35 @@ private:
                                 zRows[zRowForChain[a]].higgsAncestryValid)
           zRowsForPhoton.insert(zRowForChain[a]);
         if (zRowsForPhoton.empty()) continue;
-        bool hadronDecay = false;
-        for (int a : graph.ancestorParticles(static_cast<int>(c)))
-          if (isHadronPdg(graph.particles[a].pdgId())) { hadronDecay = true; break; }
+        std::set<int> hadronDecayAncestorChains, beamAncestorChains;
+        std::queue<int> decayLocalAncestors;
+        std::vector<unsigned char> visitedAncestor(gen->size(), 0);
+        for (int member : photonChain.members)
+          for (int mother : graph.mothers[member]) decayLocalAncestors.push(mother);
+        while (!decayLocalAncestors.empty()) {
+          const int a = decayLocalAncestors.front();
+          decayLocalAncestors.pop();
+          if (visitedAncestor[a]) continue;
+          visitedAncestor[a] = 1;
+          const auto& ancestor = graph.particles[a];
+          if (isIncomingBeamParticle(ancestor)) {
+            beamAncestorChains.insert(graph.chainOf[a]);
+            continue;
+          }
+          if (isHadronPdg(ancestor.pdgId())) hadronDecayAncestorChains.insert(graph.chainOf[a]);
+          for (int mother : graph.mothers[a]) decayLocalAncestors.push(mother);
+        }
+        const bool hadronDecay = !hadronDecayAncestorChains.empty();
         PhotonDressingRow diagnostic;
         diagnostic.gen = photonChain.last;
         diagnostic.z = zRowsForPhoton.size() == 1 ? *zRowsForPhoton.begin() : -1;
         diagnostic.nZOptions = static_cast<int>(zRowsForPhoton.size());
+        diagnostic.nHadronAncestors = static_cast<int>(hadronDecayAncestorChains.size());
+        diagnostic.nBeamAncestors = static_cast<int>(beamAncestorChains.size());
         diagnostic.hadronDecay = hadronDecay;
+        diagnostic.ancestryValid = graph.ancestryResolved(static_cast<int>(c));
+        diagnostic.ancestryAmbiguous = photonChain.ambiguous || !diagnostic.ancestryValid || zRowsForPhoton.size() > 1;
+        for (int zRow : zRowsForPhoton) diagnostic.ancestryAmbiguous |= zRows[zRow].higgsAmbiguous;
         int chosen = -1;
         double bestDr = maxDeltaR_;
         for (size_t l = 0; l < leptonRows.size(); ++l) {
@@ -1097,7 +1130,11 @@ private:
     addColumn<PhotonDressingRow,int>(*t,"genLeptonIdx",r,[](const auto&x){return x.lepton;},"nearest eligible GenLepton row, or -1");
     addColumn<PhotonDressingRow,int>(*t,"nLeptonOptions",r,[](const auto&x){return x.nOptions;},"same-Z status-1 e/mu candidates inside dressing cone");
     addColumn<PhotonDressingRow,int>(*t,"nZOptions",r,[](const auto&x){return x.nZOptions;},"number of Higgs-associated Z ancestor chains");
-    addColumn<PhotonDressingRow,int>(*t,"isHadronDecayPhoton",r,[](const auto&x){return x.hadronDecay;},"a hadron ancestor exists");
+    addColumn<PhotonDressingRow,int>(*t,"nHadronDecayAncestors",r,[](const auto&x){return x.nHadronAncestors;},"distinct non-beam hadron copy chains in decay-local ancestry");
+    addColumn<PhotonDressingRow,int>(*t,"nIncomingBeamAncestors",r,[](const auto&x){return x.nBeamAncestors;},"distinct status-4 incoming beam copy chains in production ancestry");
+    addColumn<PhotonDressingRow,int>(*t,"ancestryValid",r,[](const auto&x){return x.ancestryValid;},"all photon mother references resolve in mergedGenParticles");
+    addColumn<PhotonDressingRow,int>(*t,"ancestryAmbiguous",r,[](const auto&x){return x.ancestryAmbiguous;},"photon copy chain or Higgs-associated Z ancestry is unresolved/ambiguous");
+    addColumn<PhotonDressingRow,int>(*t,"isHadronDecayPhoton",r,[](const auto&x){return x.hadronDecay;},"a non-beam hadron copy chain occurs in decay-local ancestry");
     addColumn<PhotonDressingRow,int>(*t,"nominalAssigned",r,[](const auto&x){return x.nominalAssigned;},"assigned to nominal lepton dressing");
     addColumn<PhotonDressingRow,float>(*t,"deltaR",r,[](const auto&x){return x.dr;},"nearest lepton DeltaR, or -9999");
     e.put(std::move(t),"GenPhotonDressing");

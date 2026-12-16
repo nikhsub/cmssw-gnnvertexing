@@ -51,7 +51,12 @@ def singleton_cols(tree, table, names):
 
 
 def nrows(table):
-    return len(next(iter(table.values()))) if table else 0
+    if not table:
+        return 0
+    value = next(iter(table.values()))
+    # GenHiggsSummary is a NanoAOD singleton; singleton_cols normalizes its
+    # branch values to event-level scalars instead of one-element lists.
+    return len(value) if isinstance(value, list) else 1
 
 
 def refs(values, upper, label, allow_missing=True):
@@ -154,7 +159,7 @@ def main():
             "GenLeptonZLink": cols(tree, "GenLeptonZLink", "genLeptonIdx genZIdx tauAncestorGenPartIdx ancestryAmbiguous"),
             "GenAssociatedCharm": cols(tree, "GenAssociatedCharm", "genPartIdx firstCopyGenPartIdx lastCopyGenPartIdx motherGenPartIdx daughterGenPartIdx pdgId status statusFlags p4Valid px py pz energy firstCopyP4Valid firstPx firstPy firstPz firstEnergy firstCopyStatus firstCopyStatusFlags lastCopyStatusFlags hardProcessGenPartIdx nHardProcessCopies hardProcessStatus hardProcessStatusFlags hardProcessRole hardProcessRoleValid hardProcessP4Valid hardPx hardPy hardPz hardEnergy ancestryValid descendantLinksValid unresolvedReference ancestryAmbiguous copyChainAmbiguous copyChainBranching copyChainCycle higgsIdx nHiggsAncestors bottomAncestorGenPartIdx nBottomAncestors commonHiggsProductionAncestorGenPartIdx hasCommonHiggsProductionAncestor isAssociatedProductionCandidate"),
             "GenAssociatedCharmHardCopies": cols(tree, "GenAssociatedCharmHardCopies", "genCharmIdx genPartIdx status statusFlags p4Valid px py pz energy"),
-            "GenCharmHadron": cols(tree, "GenCharmHadron", "genPartIdx firstCopyGenPartIdx lastCopyGenPartIdx pdgId px py pz energy p4Valid ancestryValid descendantLinksValid ancestryAmbiguous copyChainAmbiguous copyChainBranching copyChainCycle unresolvedReference bottomAncestorGenPartIdx fromBottom nBottomAncestors nHiggsAncestors hasCharmQuarkAncestor nCharmAncestors multipleCharmAncestors gvIdx nGVMatches gvMatchAmbiguous"),
+            "GenCharmHadron": cols(tree, "GenCharmHadron", "genPartIdx firstCopyGenPartIdx lastCopyGenPartIdx pdgId px py pz energy p4Valid ancestryValid descendantLinksValid ancestryAmbiguous copyChainAmbiguous copyChainBranching copyChainCycle unresolvedReference bottomAncestorGenPartIdx higgsAncestorGenPartIdx fromBottom nBottomAncestors nHiggsAncestors hasCharmQuarkAncestor nCharmAncestors multipleCharmAncestors gvIdx nGVMatches gvMatchAmbiguous"),
             "GenCharmHadronCopies": cols(tree, "GenCharmHadronCopies", "genCharmHadronIdx genPartIdx"),
             "GenCharmHadronGV": cols(tree, "GenCharmHadronGV", "genCharmHadronIdx gvIdx gvGenPartIdx"),
             "GenCharmAncestry": cols(tree, "GenCharmAncestry", "genCharmIdx genCharmHadronIdx gvIdx associationStatus fromBottom ancestryAmbiguous"),
@@ -165,7 +170,7 @@ def main():
             "GenParticleMetadata": cols(tree, "GenParticleMetadata", "genPartIdx pdgId status statusFlags copyChainIdx nMothers nDaughters unresolvedMother unresolvedDaughter p4Valid px py pz energy productionVertexValid vx vy vz"),
             "GenParticleRelations": cols(tree, "GenParticleRelations", "srcGenPartIdx dstGenPartIdx relationType"),
             "GenCharmLHE": cols(tree, "GenCharmLHE", "lhePartIdx pdgId lheStatus role mother1LHEIdx mother2LHEIdx p4Valid px py pz energy"),
-            "GenPhotonDressing": cols(tree, "GenPhotonDressing", "genPartIdx genZIdx genLeptonIdx nLeptonOptions nZOptions isHadronDecayPhoton nominalAssigned deltaR"),
+            "GenPhotonDressing": cols(tree, "GenPhotonDressing", "genPartIdx genZIdx genLeptonIdx nLeptonOptions nZOptions nHadronDecayAncestors nIncomingBeamAncestors ancestryValid ancestryAmbiguous isHadronDecayPhoton nominalAssigned deltaR"),
             "GenRecoLeptonMatch": cols(tree, "GenRecoLeptonMatch", "recoHiggsIdx recoLeptonIdx genLeptonIdx genPartIdx genZIdx matchValid matchAmbiguous tauMediated nGenOptions nRecoOptions deltaR relativePtDifference"),
             "GenHiggsSummary": singleton_cols(tree, "GenHiggsSummary", "inputMissingMask genInputValid recoInputValid gvInputValid gvDaughtersInputValid gvTrackMatchInputValid seedInputValid lheInputValid trackHadidxInputValid nGenParticles nLHEParticles nGenHiggs nGenZ nGenLepton nGenAssociatedCharm nGenAssociatedCharmHardCopies nGenCharmHadron nGenCharmAncestry nGenCharmTrackLink nGenCharmSeedLink nGenCharmHadronGV nGenCharmHadronCopies nGenCharmSeedPair nGenParticleMetadata nGenParticleRelations nGenCharmLHE nGenPhotonDressing nGenRecoLeptonMatch"),
         }
@@ -332,6 +337,25 @@ def main():
                             result.add(parent); queue.append(parent)
                 return result
 
+            def ancestry_from_chain_members(members, stop_at_beam=False):
+                """Walk mother edges; incoming status-4 beams terminate decay ancestry."""
+                result, beam_chains, queue = set(), set(), deque()
+                for member in members:
+                    queue.extend(mothers[member])
+                while queue:
+                    node = queue.popleft()
+                    if node in result:
+                        continue
+                    result.add(node)
+                    mi = meta_by_gen.get(node)
+                    if mi is None:
+                        continue
+                    if stop_at_beam and meta["status"][mi] == 4:
+                        beam_chains.add(meta["copyChainIdx"][mi])
+                        continue
+                    queue.extend(mothers[node])
+                return result, beam_chains
+
             higgs_row_by_chain = {meta["copyChainIdx"][meta_by_gen[g]]: i
                                   for i, g in enumerate(t["GenHiggs"]["firstCopyGenPartIdx"])}
             for zi, first in enumerate(t["GenZ"]["firstCopyGenPartIdx"]):
@@ -356,6 +380,13 @@ def main():
             # Lepton semantics and terminal status requirement for nominal matching.
             check_p4(t["GenLepton"], "bare", t["GenLepton"]["p4Valid"], "GenLepton bare")
             check_p4(t["GenLepton"], "dressed", t["GenLepton"]["dressedP4Valid"], "GenLepton dressed")
+            for i, gen_idx in enumerate(t["GenLepton"]["genPartIdx"]):
+                if t["GenLepton"]["p4Valid"][i]:
+                    if gen_idx not in meta_by_gen:
+                        raise AssertionError(f"event {ev}: valid GenLepton bare p4 has no metadata source")
+                    p4_close(p4(t["GenLepton"], "bare", i),
+                             tuple(meta[c][meta_by_gen[gen_idx]] for c in ("px", "py", "pz", "energy")),
+                             f"event {ev} bare lepton source {i}")
             links = set(zip(t["GenLeptonZLink"]["genLeptonIdx"], t["GenLeptonZLink"]["genZIdx"]))
             if len(links) != len(t["GenLeptonZLink"]["genLeptonIdx"]):
                 raise AssertionError(f"event {ev}: duplicate GenLeptonZLink rows")
@@ -453,22 +484,95 @@ def main():
             for i, gen_idx in enumerate(photon_rows["genPartIdx"]):
                 if gen_idx not in meta_by_gen:
                     raise AssertionError(f"event {ev}: dressing photon missing from metadata")
-                if photon_rows["isHadronDecayPhoton"][i] and photon_rows["nominalAssigned"][i]:
-                    raise AssertionError(f"event {ev}: hadron-decay photon entered nominal dressing")
-                anc = ancestor_nodes(gen_idx)
-                hadron_ancestor = any(is_hadron_id(meta["pdgId"][meta_by_gen[a]]) for a in anc if a in meta_by_gen)
-                if bool(photon_rows["isHadronDecayPhoton"][i]) != hadron_ancestor:
-                    raise AssertionError(f"event {ev}: photon hadron-ancestry flag disagrees with metadata graph")
+                photon_meta = meta_by_gen[gen_idx]
+                if abs(meta["pdgId"][photon_meta]) != 22 or meta["status"][photon_meta] != 1:
+                    raise AssertionError(f"event {ev}: GenPhotonDressing source is not a stable photon")
+                chain_id = meta["copyChainIdx"][photon_meta]
+                photon_members = {g for g, mi in meta_by_gen.items() if meta["copyChainIdx"][mi] == chain_id}
+                full_anc, _ = ancestry_from_chain_members(photon_members)
+                decay_anc, beam_chains = ancestry_from_chain_members(photon_members, stop_at_beam=True)
+                hadron_chains = {meta["copyChainIdx"][meta_by_gen[a]] for a in decay_anc
+                                 if a in meta_by_gen and meta["status"][meta_by_gen[a]] != 4
+                                 and is_hadron_id(meta["pdgId"][meta_by_gen[a]])}
+                ancestry_valid = not any(meta["unresolvedMother"][meta_by_gen[a]]
+                                         for a in photon_members | full_anc if a in meta_by_gen)
+                z_options = set()
+                for zi, zfirst in enumerate(t["GenZ"]["firstCopyGenPartIdx"]):
+                    zchain = meta["copyChainIdx"][meta_by_gen[zfirst]]
+                    if zchain in {meta["copyChainIdx"][meta_by_gen[a]] for a in full_anc if a in meta_by_gen} and \
+                            t["GenZ"]["nHiggsAncestors"][zi] > 0 and t["GenZ"]["higgsAncestryValid"][zi]:
+                        z_options.add(zi)
+                if (photon_rows["nHadronDecayAncestors"][i] != len(hadron_chains) or
+                        photon_rows["nIncomingBeamAncestors"][i] != len(beam_chains) or
+                        bool(photon_rows["isHadronDecayPhoton"][i]) != bool(hadron_chains) or
+                        bool(photon_rows["ancestryValid"][i]) != ancestry_valid or
+                        photon_rows["nZOptions"][i] != len(z_options)):
+                    raise AssertionError(f"event {ev}: decay-local photon ancestry diagnostics disagree with saved graph")
+                expected_z = next(iter(z_options)) if len(z_options) == 1 else -1
+                if photon_rows["genZIdx"][i] != expected_z:
+                    raise AssertionError(f"event {ev}: photon unique GenZ reference disagrees with ancestry")
+                copy_branch, copy_cycle = copy_graph_flags(photon_members, meta, meta_by_gen, mothers, daughters)
+                same_pdg_indegree = {g: 0 for g in photon_members}
+                same_pdg_outdegree = {g: 0 for g in photon_members}
+                for src in photon_members:
+                    for dst in daughters[src]:
+                        if dst in photon_members and meta["pdgId"][meta_by_gen[src]] == meta["pdgId"][meta_by_gen[dst]]:
+                            same_pdg_indegree[dst] += 1
+                            same_pdg_outdegree[src] += 1
+                copy_ambiguous = (copy_branch or copy_cycle or
+                                  sum(value == 0 for value in same_pdg_indegree.values()) != 1 or
+                                  sum(value == 0 for value in same_pdg_outdegree.values()) != 1)
+                expected_ambiguous = (copy_ambiguous or not ancestry_valid or len(z_options) > 1 or
+                    any(t["GenZ"]["higgsAncestryAmbiguous"][zi] for zi in z_options))
+                if bool(photon_rows["ancestryAmbiguous"][i]) != expected_ambiguous:
+                    raise AssertionError(f"event {ev}: photon ancestry ambiguity disagrees with copy/Z graph")
+
+                options = []
+                photon_p4 = tuple(meta[c][photon_meta] for c in ("px", "py", "pz", "energy"))
+                for li in range(n_l):
+                    if (t["GenLepton"]["nominalMatchEligible"][li] and t["GenLepton"]["zIdx"][li] in z_options):
+                        dr = delta_r(p4(t["GenLepton"], "bare", li), photon_p4)
+                        if math.isfinite(dr) and dr < args.max_delta_r:
+                            options.append((dr, li))
+                options.sort(key=lambda item: (item[0], item[1]))
+                if photon_rows["nLeptonOptions"][i] != len(options):
+                    raise AssertionError(f"event {ev}: photon eligible-lepton option count is incorrect")
+                chosen = photon_rows["genLeptonIdx"][i]
+                if options:
+                    min_dr = options[0][0]
+                    chosen_options = {li: dr for dr, li in options}
+                    if chosen not in chosen_options or chosen_options[chosen] - min_dr > MATCH_DR_SERIALIZATION_TOL:
+                        raise AssertionError(f"event {ev}: photon was not assigned to a nearest eligible lepton")
+                    # If serialized distances are resolvably tied, production
+                    # uses lowest GenLepton row as its deterministic tie break.
+                    tied = [li for dr, li in options if math.isclose(dr, min_dr, rel_tol=0.0,
+                                                                      abs_tol=MATCH_DR_SERIALIZATION_TOL)]
+                    if len(tied) > 1 and all(chosen_options[li] == min_dr for li in tied) and chosen != min(tied):
+                        raise AssertionError(f"event {ev}: exact serialized photon-distance tie is not deterministic")
+                    expected_dr = chosen_options[chosen]
+                else:
+                    if chosen != -1:
+                        raise AssertionError(f"event {ev}: photon has a lepton assignment without eligible options")
+                    expected_dr = MISSING
+                actual_dr = photon_rows["deltaR"][i]
+                if expected_dr == MISSING:
+                    if actual_dr != MISSING:
+                        raise AssertionError(f"event {ev}: unassigned photon lacks missing DeltaR sentinel")
+                elif not math.isclose(actual_dr, expected_dr, rel_tol=MATCH_DR_SERIALIZATION_TOL,
+                                      abs_tol=MATCH_DR_SERIALIZATION_TOL):
+                    raise AssertionError(f"event {ev}: nearest eligible photon DeltaR is incorrect")
+                should_assign = chosen >= 0 and not hadron_chains and len(z_options) == 1
+                if bool(photon_rows["nominalAssigned"][i]) != should_assign:
+                    raise AssertionError(f"event {ev}: nominal photon assignment disagrees with dressing criteria")
                 li = photon_rows["genLeptonIdx"][i]
                 if photon_rows["nominalAssigned"][i]:
-                    if li < 0 or li >= n_l or photon_rows["nZOptions"][i] != 1:
+                    if li < 0 or li >= n_l or len(z_options) != 1:
                         raise AssertionError(f"event {ev}: nominal photon assignment has ambiguous references")
                     if t["GenLepton"]["zIdx"][li] != photon_rows["genZIdx"][i]:
                         raise AssertionError(f"event {ev}: dressed photon and lepton do not share the recorded Z")
                     assigned[li].append(gen_idx)
                     if photon_rows["nLeptonOptions"][i] > 1:
                         ambiguous_dressing.add(li)
-                    photon_p4 = tuple(meta[c][meta_by_gen[gen_idx]] for c in ("px", "py", "pz", "energy"))
                     dr = delta_r(p4(t["GenLepton"], "bare", li), photon_p4)
                     if not math.isclose(dr, photon_rows["deltaR"][i], rel_tol=2.e-5, abs_tol=2.e-5):
                         raise AssertionError(f"event {ev}: photon dressing DeltaR does not recompute")
