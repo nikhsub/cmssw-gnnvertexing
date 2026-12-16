@@ -15,6 +15,7 @@
 #include "DataFormats/TrackReco/interface/Track.h"
 #include "DataFormats/TrackReco/interface/TrackFwd.h"
 #include "DataFormats/VertexReco/interface/Vertex.h"
+#include "PhysicsTools/SimpleVertexTable/interface/CovarianceValidity.h"
 #include "RecoVertex/KalmanVertexFit/interface/KalmanVertexFitter.h"
 #include "RecoVertex/VertexPrimitives/interface/ConvertError.h"
 #include "TrackingTools/IPTools/interface/IPTools.h"
@@ -72,28 +73,6 @@ namespace {
     if (!transient && id.isValid())
       return std::make_tuple(0U, id.processIndex(), id.productIndex(), key, std::uintptr_t{0});
     return std::make_tuple(1U, 0U, 0U, 0U, reinterpret_cast<std::uintptr_t>(object));
-  }
-
-  bool finiteCovariance(const reco::Vertex::Error& covariance) {
-    for (int i = 0; i < 3; ++i)
-      for (int j = 0; j < 3; ++j)
-        if (!std::isfinite(covariance(i, j))) return false;
-    return true;
-  }
-
-  bool positiveSemidefinite(const reco::Vertex::Error& covariance) {
-    if (!finiteCovariance(covariance)) return false;
-    const double xx = covariance(0, 0), xy = covariance(0, 1), xz = covariance(0, 2);
-    const double yy = covariance(1, 1), yz = covariance(1, 2), zz = covariance(2, 2);
-    const double scale = std::max({std::abs(xx), std::abs(yy), std::abs(zz), 1.e-30});
-    const double tolerance2 = 1.e-10 * scale * scale;
-    const double tolerance3 = tolerance2 * scale;
-    const double minorXY = xx * yy - xy * xy;
-    const double minorXZ = xx * zz - xz * xz;
-    const double minorYZ = yy * zz - yz * yz;
-    const double determinant = xx * yy * zz + 2. * xy * xz * yz - xx * yz * yz - yy * xz * xz - zz * xy * xy;
-    return xx >= 0. && yy >= 0. && zz >= 0. && minorXY >= -tolerance2 && minorXZ >= -tolerance2 &&
-           minorYZ >= -tolerance2 && determinant >= -tolerance3;
   }
 
   bool finitePosition(const reco::Vertex::Point& point) {
@@ -513,13 +492,7 @@ private:
                   if (covarianceFinite) {
                     for (size_t i = 0; i < fit.covariance.size(); ++i)
                       fit.covariance[i] = static_cast<float>(covarianceValues[i]);
-                    reco::Vertex::Error serializedCovariance;
-                    serializedCovariance(0, 0) = fit.covariance[0]; serializedCovariance(0, 1) = fit.covariance[1];
-                    serializedCovariance(0, 2) = fit.covariance[2]; serializedCovariance(1, 0) = fit.covariance[1];
-                    serializedCovariance(1, 1) = fit.covariance[3]; serializedCovariance(1, 2) = fit.covariance[4];
-                    serializedCovariance(2, 0) = fit.covariance[2]; serializedCovariance(2, 1) = fit.covariance[4];
-                    serializedCovariance(2, 2) = fit.covariance[5];
-                    fit.covarianceValid = positiveSemidefinite(serializedCovariance);
+                    fit.covarianceValid = simplevertex::covarianceIsPositiveSemidefinite(fit.covariance);
                   }
                   const int ndofInt = static_cast<int>(std::lround(ndof));
                   if (ndofInt > 0 && std::abs(ndof - ndofInt) < 1.e-6) {
@@ -650,7 +623,9 @@ private:
       seedCovariance(2, 0) = cxz[i]; seedCovariance(2, 1) = cyz[i]; seedCovariance(2, 2) = czz[i];
       const bool seedPositionValid = fitValid[i] && std::isfinite(vx[i]) && std::isfinite(vy[i]) &&
                                      std::isfinite(vz[i]) && vx[i] > kInvalid && vy[i] > kInvalid && vz[i] > kInvalid;
-      const bool seedCovarianceIsValid = covValid[i] && positiveSemidefinite(seedCovariance);
+      const std::array<float, 6> serializedSeedCovariance{{cxx[i], cxy[i], cxz[i], cyy[i], cyz[i], czz[i]}};
+      const bool seedCovarianceIsValid = covValid[i] &&
+          simplevertex::covarianceIsPositiveSemidefinite(serializedSeedCovariance);
       SeedGeometry geometry;
       if (fit.fitValid && seedPositionValid) {
         geometry = seedGeometry(vx[i], vy[i], vz[i], seedCovariance, seedCovarianceIsValid,

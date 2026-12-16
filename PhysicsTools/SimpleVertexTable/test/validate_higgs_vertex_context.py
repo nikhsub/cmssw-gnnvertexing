@@ -7,6 +7,7 @@ import math
 import awkward as ak
 import numpy as np
 import uproot
+from covariance_validity import covariance_is_psd, run_regression_cases
 
 MISSING = -9999.0
 # Distances and uncertainties are in cm. 1e-7 cm is 0.001 micron and is
@@ -58,17 +59,9 @@ def covariance(row, prefix):
 
 
 def covariance_psd(matrix):
-    if not np.all(np.isfinite(matrix)):
-        return False
-    xx, xy, xz = matrix[0, 0], matrix[0, 1], matrix[0, 2]
-    yy, yz, zz = matrix[1, 1], matrix[1, 2], matrix[2, 2]
-    scale = max(abs(xx), abs(yy), abs(zz), 1e-30)
-    tolerance2 = 1e-10 * scale * scale
-    tolerance3 = tolerance2 * scale
-    minors = (xx * yy - xy * xy, xx * zz - xz * xz, yy * zz - yz * yz)
-    determinant = xx * yy * zz + 2. * xy * xz * yz - xx * yz * yz - yy * xz * xz - zz * xy * xy
-    return bool(xx >= 0. and yy >= 0. and zz >= 0. and all(x >= -tolerance2 for x in minors)
-                and determinant >= -tolerance3)
+    values = (matrix[0, 0], matrix[0, 1], matrix[0, 2],
+              matrix[1, 1], matrix[1, 2], matrix[2, 2])
+    return covariance_is_psd(values)
 
 
 def is_value(value):
@@ -76,6 +69,7 @@ def is_value(value):
 
 
 def validate_file(path):
+    run_regression_cases()
     with uproot.open(path) as source:
         tree = source["Events"]
         vertex = read_singleton(
@@ -92,7 +86,7 @@ def validate_file(path):
         )
         seeds = read_table(
             tree, "Seed",
-            "rank trk1Idx trk2Idx vtxFitValid vtxCovarianceValid vtxX vtxY vtxZ vtxCovXX vtxCovXY vtxCovXZ vtxCovYY vtxCovYZ vtxCovZZ pt eta phi",
+            "rank trk1Idx trk2Idx vtxFitValid vtxCovarianceValid vtxX vtxY vtxZ vtxCovXX vtxCovXY vtxCovXZ vtxCovYY vtxCovYZ vtxCovZZ vtxSigmaX vtxSigmaY vtxSigmaZ vtxLxyValid vtxLxyErr vtxLxySig vtxSignedLxyValid vtxSignedLxySig vtxL3DValid vtxL3DErr vtxL3DSig vtxPerpendicularValid vtxPerpDisplacementSig pt eta phi",
         )
         seed_geometry = read_table(
             tree, "CtxSeedHiggs",
@@ -111,6 +105,31 @@ def validate_file(path):
             nhiggs = len(higgs["isBest"][event])
             ntracks = len(graph_tracks["pt"][event])
             nseeds = len(seeds["rank"][event])
+            seed_cov_valid = []
+            for row in range(nseeds):
+                raw_cov = tuple(seeds[name][event][row] for name in
+                                ("vtxCovXX", "vtxCovXY", "vtxCovXZ", "vtxCovYY", "vtxCovYZ", "vtxCovZZ"))
+                fit_ok = bool(seeds["vtxFitValid"][event][row])
+                cov_ok = bool(seeds["vtxCovarianceValid"][event][row])
+                if fit_ok:
+                    if not all(math.isfinite(value) for value in raw_cov):
+                        raise AssertionError(f"Fitted seed covariance is nonfinite in event {event}, row {row}")
+                    expected_cov_ok = covariance_is_psd(raw_cov)
+                    if cov_ok != expected_cov_ok:
+                        raise AssertionError(f"Seed covariance validity disagrees with serialized float32 matrix in event {event}, row {row}")
+                else:
+                    if cov_ok or any(value != MISSING for value in raw_cov):
+                        raise AssertionError(f"Unfitted seed has covariance validity/data in event {event}, row {row}")
+                    expected_cov_ok = False
+                seed_cov_valid.append(expected_cov_ok)
+                if not expected_cov_ok:
+                    for name in ("vtxSigmaX", "vtxSigmaY", "vtxSigmaZ", "vtxLxyErr", "vtxLxySig",
+                                 "vtxSignedLxySig", "vtxL3DErr", "vtxL3DSig", "vtxPerpDisplacementSig"):
+                        if seeds[name][event][row] != MISSING:
+                            raise AssertionError(f"Covariance-invalid seed has nonmissing {name} in event {event}, row {row}")
+                    for name in ("vtxLxyValid", "vtxSignedLxyValid", "vtxL3DValid", "vtxPerpendicularValid"):
+                        if seeds[name][event][row]:
+                            raise AssertionError(f"Covariance-invalid seed has {name}=1 in event {event}, row {row}")
             if len(tracks["trackIdx"][event]) != ntracks:
                 raise AssertionError(f"CtxTrackHiggs row count differs from track table in event {event}")
             if len(seed_geometry["seedIdx"][event]) != nseeds:
@@ -367,10 +386,8 @@ def validate_file(path):
                     "vtxCovXZ": seeds["vtxCovXZ"][event][row], "vtxCovYY": seeds["vtxCovYY"][event][row],
                     "vtxCovYZ": seeds["vtxCovYZ"][event][row], "vtxCovZZ": seeds["vtxCovZZ"][event][row],
                 }, "vtx")
-                if seeds["vtxCovarianceValid"][event][row] and not covariance_psd(seed_cov):
-                    raise AssertionError(f"Seed covariance marked valid but not PSD in event {event}, row {row}")
                 higgs_cov = covariance(v, "")
-                covs_valid = (bool(seeds["vtxCovarianceValid"][event][row]) and covariance_psd(seed_cov) and
+                covs_valid = (seed_cov_valid[row] and
                               bool(v["covarianceValid"]) and covariance_psd(higgs_cov))
                 expected_uncertainty = False
                 expected_lxy_valid = expected_l3d_valid = False

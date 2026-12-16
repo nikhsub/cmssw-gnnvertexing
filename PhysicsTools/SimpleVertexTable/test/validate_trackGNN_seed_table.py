@@ -16,6 +16,8 @@ try:
 except ImportError as exc:
     raise SystemExit("Install/import uproot, awkward, and NumPy in the validation environment: %s" % exc)
 
+from covariance_validity import covariance_is_psd, run_regression_cases
+
 
 def values(arrays, name, event):
     return ak.to_list(arrays[name][event])
@@ -36,14 +38,11 @@ def require(condition, errors, message):
 def covariance_psd(row, prefix="Seed_"):
     xx, xy, xz = (float(row[prefix + x]) for x in ("vtxCovXX", "vtxCovXY", "vtxCovXZ"))
     yy, yz, zz = (float(row[prefix + x]) for x in ("vtxCovYY", "vtxCovYZ", "vtxCovZZ"))
-    matrix = np.asarray([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]], dtype=np.float64)
-    if not np.isfinite(matrix).all():
-        return False
-    scale = max(float(np.max(np.abs(matrix))), 1.e-30)
-    return bool(np.linalg.eigvalsh(matrix).min() >= -1.e-8 * scale)
+    return covariance_is_psd((xx, xy, xz, yy, yz, zz))
 
 
 def main():
+    run_regression_cases()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root_file")
     parser.add_argument("--tree", default="Events")

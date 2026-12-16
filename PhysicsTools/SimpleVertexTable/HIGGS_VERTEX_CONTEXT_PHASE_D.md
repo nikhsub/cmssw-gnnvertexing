@@ -64,7 +64,10 @@ The symmetric position covariance is stored by its six independent entries
 `covXX`, `covXY`, `covXZ`, `covYY`, `covYZ`, and `covZZ` in cm². `fitValid`
 describes finite fit position and quality; `covarianceValid` separately says
 the six serialized float covariance entries are finite and positive
-semidefinite using the same principal-minor tolerance as the validator.
+semidefinite under the shared exact principal-minor predicate on the serialized
+float32 values. No scale-dependent tolerance or covariance regularization is
+applied; invalid raw components are retained and covariance-dependent errors
+are masked.
 `probability`
 has its own `probabilityValid` flag.
 
@@ -138,6 +141,7 @@ cmsRun PhysicsTools/SimpleVertexTable/test/trackGNN_downstream_context_cfg.py \
   isMC=True maxEvents=4000 outfile=phased_hzzc.root \
   enableHiggsContext=True enableLeptonTrackLinks=True enableHiggsVertexContext=True
 python3 PhysicsTools/SimpleVertexTable/test/validate_higgs_vertex_context.py phased_hzzc.root
+python3 PhysicsTools/SimpleVertexTable/test/covariance_validity.py
 ```
 
 Repeat with HZZb 4FS MiniAODv2 and a different output file. The validator

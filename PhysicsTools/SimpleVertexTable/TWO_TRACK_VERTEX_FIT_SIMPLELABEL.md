@@ -43,6 +43,27 @@ enabled, `vertexFitSummary` records track/pair counts, fit attempts, successes,
 failures, covariance-invalid fits, transient-track construction time, fit
 time, and producer time. Timing values are `-1` when timing is disabled.
 
+Covariance validity is evaluated on the six float32 values that are passed to
+`FlatTable`. Its default `mantissaBits=-1` keeps those values unchanged; ROOT
+stores the columns as float32. The shared predicate checks all principal
+minors using exact dyadic arithmetic on the serialized float components, with
+no scale-dependent PSD tolerance. The previous determinant allowance scaled
+as `1e-10 × max(|Cxx|,|Cyy|,|Czz|)^3`; for a covariance scale near
+`1.17e3 cm²`, that allowed a determinant deficit near `0.16 cm⁶`, enough to
+mark a matrix with a negative eigenvalue around `-1.6e-6 cm²` as valid. This
+was a producer acceptance issue, not extra precision loss in FlatTable/ROOT.
+Invalid covariance components remain stored for diagnosis, while covariance-
+dependent errors and significances keep the `-9999` sentinel.
+
+The C++ and Python regression fixtures cover a nearly singular positive
+matrix, the large-scale negative-eigenvalue case above, a plainly indefinite
+matrix, and a well-conditioned positive matrix. Run them with:
+
+```bash
+scram b runtests
+python3 PhysicsTools/SimpleVertexTable/test/covariance_validity.py
+```
+
 Example from the CMSSW source area:
 
 ```bash

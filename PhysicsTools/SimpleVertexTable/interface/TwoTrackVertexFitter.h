@@ -3,6 +3,7 @@
 
 #include "DataFormats/TrackReco/interface/Track.h"
 #include "DataFormats/VertexReco/interface/Vertex.h"
+#include "PhysicsTools/SimpleVertexTable/interface/CovarianceValidity.h"
 #include "RecoVertex/KalmanVertexFit/interface/KalmanVertexFitter.h"
 #include "RecoVertex/VertexPrimitives/interface/ConvertError.h"
 #include "TrackingTools/TransientTrack/interface/TransientTrack.h"
@@ -109,12 +110,9 @@ public:
       out.covariance = {{static_cast<float>(cov(0, 0)), static_cast<float>(cov(0, 1)),
                          static_cast<float>(cov(0, 2)), static_cast<float>(cov(1, 1)),
                          static_cast<float>(cov(1, 2)), static_cast<float>(cov(2, 2))}};
-      if (cov(0, 0) >= 0.) out.sigmaX = std::sqrt(cov(0, 0));
-      if (cov(1, 1) >= 0.) out.sigmaY = std::sqrt(cov(1, 1));
-      if (cov(2, 2) >= 0.) out.sigmaZ = std::sqrt(cov(2, 2));
       const float rawFloats[] = {out.x, out.y, out.z, out.chi2, out.ndof, out.chi2Ndof, out.probability,
-                                 out.sigmaX, out.sigmaY, out.sigmaZ, out.covariance[0], out.covariance[1],
-                                 out.covariance[2], out.covariance[3], out.covariance[4], out.covariance[5]};
+                                 out.covariance[0], out.covariance[1], out.covariance[2], out.covariance[3],
+                                 out.covariance[4], out.covariance[5]};
       for (float value : rawFloats) {
         if (!std::isfinite(value)) {
           out = Result{};
@@ -122,26 +120,15 @@ public:
           return out;
         }
       }
-      // A CachingVertex can be marked valid while its covariance is numerically
-      // indefinite. Keep the fit position/quality and raw matrix for diagnosis,
-      // but gate covariance-dependent uncertainties with this separate flag.
-      // Validate the values that will actually be serialized in the float
-      // NanoAOD branches, so this mask agrees with downstream ROOT checks.
-      const double covXX = out.covariance[0], covXY = out.covariance[1], covXZ = out.covariance[2];
-      const double covYY = out.covariance[3], covYZ = out.covariance[4], covZZ = out.covariance[5];
-      const double covarianceScale = std::max({std::abs(covXX), std::abs(covYY),
-                                               std::abs(covZZ), 1.e-30});
-      const double tolerance2 = 1.e-10 * covarianceScale * covarianceScale;
-      const double tolerance3 = tolerance2 * covarianceScale;
-      const double minorXY = covXX * covYY - covXY * covXY;
-      const double minorXZ = covXX * covZZ - covXZ * covXZ;
-      const double minorYZ = covYY * covZZ - covYZ * covYZ;
-      const double determinant = covXX * covYY * covZZ + 2. * covXY * covXZ * covYZ -
-                                 covXX * covYZ * covYZ - covYY * covXZ * covXZ - covZZ * covXY * covXY;
-      out.covarianceValid = covXX >= 0. && covYY >= 0. &&
-                            covZZ >= 0. && minorXY >= -tolerance2 &&
-                            minorXZ >= -tolerance2 && minorYZ >= -tolerance2 &&
-                            determinant >= -tolerance3;
+      // Validate exactly the float32 matrix that FlatTable persists. A valid
+      // fit may have a non-PSD covariance; retain its raw matrix but suppress
+      // every covariance-dependent uncertainty in that case.
+      out.covarianceValid = simplevertex::covarianceIsPositiveSemidefinite(out.covariance);
+      if (out.covarianceValid) {
+        out.sigmaX = std::sqrt(out.covariance[0]);
+        out.sigmaY = std::sqrt(out.covariance[3]);
+        out.sigmaZ = std::sqrt(out.covariance[5]);
+      }
 
       if (!primaryVertex || primaryVertex->isFake()) return out;
       const auto& pvc = primaryVertex->covariance();

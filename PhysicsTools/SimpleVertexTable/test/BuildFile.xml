@@ -1,0 +1,2 @@
+<bin file="test_covariance_validity.cc" name="testCovarianceValidity"/>
+<test name="testCovarianceValidity" command="testCovarianceValidity"/>
