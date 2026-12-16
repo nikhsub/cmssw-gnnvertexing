@@ -117,7 +117,8 @@ void GVProducer::produce(edm::Event& iEvent, const edm::EventSetup&) {
     std::vector<float> GV_maxDaughterPairDeltaR;
     std::vector<float> Daughters_pt, Daughters_eta, Daughters_phi;
     std::vector<float> Daughters_vx, Daughters_vy, Daughters_vz;
-    std::vector<int> Daughters_charge, Daughters_GVidx, Daughters_pdgId, Daughters_statusFlags;
+    std::vector<int> Daughters_charge, Daughters_GVidx, Daughters_pdgId, Daughters_statusFlags, Daughters_genPartIdx;
+    std::vector<int> Hadron_genPartIdx;
 
     std::vector<float> allHadron_GVx, allHadron_GVy, allHadron_GVz;
     std::vector<float> allHadron_GVx_i, allHadron_GVy_i, allHadron_GVz_i;
@@ -125,7 +126,7 @@ void GVProducer::produce(edm::Event& iEvent, const edm::EventSetup&) {
     std::vector<float> allHadron_pt, allHadron_eta, allHadron_phi;
 
     std::vector<float> directDaughters_pt, directDaughters_eta, directDaughters_phi;
-    std::vector<int> directDaughters_charge, directDaughters_GVidx, directDaughters_pdgId;
+    std::vector<int> directDaughters_charge, directDaughters_GVidx, directDaughters_pdgId, directDaughters_genPartIdx;
 
     // Filling Hadrons and Daughters vectors
     int ngv = 0;
@@ -140,7 +141,7 @@ void GVProducer::produce(edm::Event& iEvent, const edm::EventSetup&) {
 
         // Collect stable charged daughters
         std::vector<float> temp_pt, temp_eta, temp_phi, temp_vx, temp_vy, temp_vz;
-        std::vector<int> temp_charge, temp_GVidx, temp_flav, temp_pdgId, temp_statusFlags;
+        std::vector<int> temp_charge, temp_GVidx, temp_flav, temp_pdgId, temp_statusFlags, temp_genPartIdx;
         int nPack = 0;
         float vx = std::numeric_limits<float>::quiet_NaN();
         float vy = std::numeric_limits<float>::quiet_NaN();
@@ -164,6 +165,7 @@ void GVProducer::produce(edm::Event& iEvent, const edm::EventSetup&) {
                     temp_vz.push_back(dau->vz());
                     temp_charge.push_back(dau->charge());
                     temp_pdgId.push_back(dau->pdgId());
+                    temp_genPartIdx.push_back(static_cast<int>(j));
                     const reco::GenParticle* genDau = dynamic_cast<const reco::GenParticle*>(dau);
                     if (genDau) {
                         temp_statusFlags.push_back(packGenStatusFlags(genDau->statusFlags()));
@@ -181,6 +183,7 @@ void GVProducer::produce(edm::Event& iEvent, const edm::EventSetup&) {
             Hadron_eta.push_back(hadron->eta());
             Hadron_phi.push_back(hadron->phi());
             Hadron_pdgId.push_back(hadron->pdgId());
+            Hadron_genPartIdx.push_back(static_cast<int>(i));
             Hadron_pdgClass.push_back(hadPDG);
 
             ngv++;
@@ -234,6 +237,7 @@ void GVProducer::produce(edm::Event& iEvent, const edm::EventSetup&) {
             Daughters_charge.insert(Daughters_charge.end(), temp_charge.begin(), temp_charge.end());
             Daughters_pdgId.insert(Daughters_pdgId.end(), temp_pdgId.begin(), temp_pdgId.end());
             Daughters_statusFlags.insert(Daughters_statusFlags.end(), temp_statusFlags.begin(), temp_statusFlags.end());
+            Daughters_genPartIdx.insert(Daughters_genPartIdx.end(), temp_genPartIdx.begin(), temp_genPartIdx.end());
             Daughters_GVidx.insert(Daughters_GVidx.end(), temp_GVidx.begin(), temp_GVidx.end());
 
             for (size_t j = 0; j < genParticles->size(); ++j) {
@@ -247,6 +251,7 @@ void GVProducer::produce(edm::Event& iEvent, const edm::EventSetup&) {
                         directDaughters_phi.push_back(dau->phi());
                         directDaughters_charge.push_back(dau->charge());
                         directDaughters_pdgId.push_back(dau->pdgId());
+                        directDaughters_genPartIdx.push_back(static_cast<int>(j));
                         directDaughters_GVidx.push_back(ngv - 1);
                     }
                 }
@@ -296,6 +301,7 @@ void GVProducer::produce(edm::Event& iEvent, const edm::EventSetup&) {
     gvTable->addColumn<float>("y_i", Hadron_GVy_i, "Born y coordinate of GV ");
     gvTable->addColumn<float>("z_i", Hadron_GVz_i, "Born z coordinate of GV ");
     gvTable->addColumn<int>("Hadron_pdgId", Hadron_pdgId, "Hadron_pdgId");
+    gvTable->addColumn<int>("genPartIdx", Hadron_genPartIdx, "Exact row index in the input mergedGenParticles collection");
     gvTable->addColumn<int>("isB", Hadron_isB, "isB");
     gvTable->addColumn<int>("isTau", Hadron_isTau, "isTau");
     gvTable->addColumn<int>("isD", Hadron_isD, "isD");
@@ -318,6 +324,7 @@ void GVProducer::produce(edm::Event& iEvent, const edm::EventSetup&) {
     dauTable->addColumn<int>("pdgId", Daughters_pdgId, "Daughter pdgId");
     dauTable->addColumn<int>("statusFlags", Daughters_statusFlags, "statusFlags");
     dauTable->addColumn<int>("hadronIndex", Daughters_GVidx, "Hadron index");
+    dauTable->addColumn<int>("genPartIdx", Daughters_genPartIdx, "Exact row index in the input mergedGenParticles collection");
 
     auto directdauTable = std::make_unique<nanoaod::FlatTable>(directDaughters_pt.size(), "GVDirectDaughters", false);
     directdauTable->addColumn<float>("pt", directDaughters_pt, "Daughter pt");
@@ -326,6 +333,7 @@ void GVProducer::produce(edm::Event& iEvent, const edm::EventSetup&) {
     directdauTable->addColumn<int>("charge", directDaughters_charge, "Daughter charge");
     directdauTable->addColumn<int>("pdgId", directDaughters_pdgId, "Daughter pdgId");
     directdauTable->addColumn<int>("hadronIndex", directDaughters_GVidx, "Hadron index");
+    directdauTable->addColumn<int>("genPartIdx", directDaughters_genPartIdx, "Exact row index in the input mergedGenParticles collection");
 
     iEvent.put(std::move(gvTable), "GVTable");
     iEvent.put(std::move(rejectedGVTable), "rejectedGVTable");

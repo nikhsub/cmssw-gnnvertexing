@@ -25,6 +25,8 @@ options.register("enableLeptonTrackLinks", True, VarParsing.multiplicity.singlet
                  VarParsing.varType.bool, "Write exact reconstructed lepton-to-track association rows")
 options.register("enableHiggsVertexContext", True, VarParsing.multiplicity.singleton,
                  VarParsing.varType.bool, "Fit the best four-lepton vertex and write Higgs-relative track/seed geometry")
+options.register("enableGenHiggsContext", True, VarParsing.multiplicity.singleton,
+                 VarParsing.varType.bool, "Write MC generator Higgs, associated charm ancestry, and reco/gen lepton associations")
 options.register("higgsSignalMassMin", 105.0, VarParsing.multiplicity.singleton,
                  VarParsing.varType.float, "Inclusive lower edge of the Higgs signal window [GeV]")
 options.register("higgsSignalMassMax", 140.0, VarParsing.multiplicity.singleton,
@@ -34,6 +36,10 @@ if options.enableLeptonTrackLinks and not options.enableHiggsContext:
     raise ValueError("enableLeptonTrackLinks requires enableHiggsContext (CtxLepton)")
 if options.enableHiggsVertexContext and not (options.enableHiggsContext and options.enableLeptonTrackLinks):
     raise ValueError("enableHiggsVertexContext requires enableHiggsContext and enableLeptonTrackLinks")
+if options.enableGenHiggsContext and not options.isMC:
+    raise ValueError("enableGenHiggsContext is MC-only; use enableGenHiggsContext=False for data")
+if options.enableGenHiggsContext and not options.enableHiggsContext:
+    raise ValueError("enableGenHiggsContext requires enableHiggsContext for reconstructed-to-generator lepton diagnostics")
 
 # Default validation input is the local HZZc 4FS MiniAODv2 sample. Override it
 # with inputFiles=... for HZZb or a remote file.
@@ -64,6 +70,7 @@ from PhysicsTools.SimpleVertexTable.sv_reco_cff import (
     trackGNNVertexContext,
     trackGNNLeptonTrackLink,
     trackGNNHiggsVertexContext,
+    trackGNNGenHiggsContext,
     svTable,
 )
 
@@ -100,6 +107,7 @@ process.trackGNNPFContext = trackGNNPFContext.clone(
 process.trackGNNVertexContext = trackGNNVertexContext.clone()
 process.trackGNNLeptonTrackLink = trackGNNLeptonTrackLink.clone()
 process.trackGNNHiggsVertexContext = trackGNNHiggsVertexContext.clone()
+process.trackGNNGenHiggsContext = trackGNNGenHiggsContext.clone()
 
 # Reconstructed HZZ tables are optional and run on their own non-filtering path.
 if options.enableHiggsContext:
@@ -166,6 +174,8 @@ if options.enableLeptonTrackLinks:
     process.leptonTrackLinkPath = cms.Path(process.trackGNNLeptonTrackLink)
 if options.enableHiggsVertexContext:
     process.higgsVertexContextPath = cms.Path(process.trackGNNHiggsVertexContext)
+if options.enableGenHiggsContext:
+    process.genHiggsContextPath = cms.Path(process.trackGNNGenHiggsContext)
 
 output_commands = [
     "drop *",
@@ -183,6 +193,8 @@ if options.enableLeptonTrackLinks:
     output_commands.append("keep nanoaodFlatTable_trackGNNLeptonTrackLink_*_*")
 if options.enableHiggsVertexContext:
     output_commands.append("keep nanoaodFlatTable_trackGNNHiggsVertexContext_*_*")
+if options.enableGenHiggsContext:
+    output_commands.append("keep nanoaodFlatTable_trackGNNGenHiggsContext_*_*")
 if options.isMC:
     output_commands += [
         "keep nanoaodFlatTable_genVertexTable_*_*",
