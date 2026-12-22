@@ -17,6 +17,8 @@ options.register("enableD1Inference", False, VarParsing.multiplicity.singleton,
                  VarParsing.varType.bool, "Run the opt-in prompt-D ONNX model alongside frozen B0")
 options.register("saveD1Embeddings", False, VarParsing.multiplicity.singleton,
                  VarParsing.varType.bool, "Write the independent 128D prompt-D D1 embedding table")
+options.register("enableUParTInference", False, VarParsing.multiplicity.singleton,
+                 VarParsing.varType.bool, "Run independent UParT AK4 PUPPI V1 jet inference and save jet scores")
 options.register("minChargedPt", 0.1, VarParsing.multiplicity.singleton,
                  VarParsing.varType.float, "Minimum charged PF candidate pT [GeV]")
 options.register("minNeutralPt", 0.1, VarParsing.multiplicity.singleton,
@@ -134,6 +136,12 @@ if options.enableHiggsContext:
         signalMassMax=options.higgsSignalMassMax,
     )
 
+# UParT owns a separate updateJetCollection task and output path. It does not
+# alter the track graph, B0/D1 inference or seed producer configuration.
+if options.enableUParTInference:
+    from PhysicsTools.SimpleVertexTable.upart_inference_cff import add_upart_v1_inference
+    process = add_upart_v1_inference(process)
+
 # This is the established slimmedSecondaryVertices table with the same 2-sigma
 # displacement selection and source-daughter mappings used by the earlier
 # validation workflow. CtxSV separately retains the complete source collection.
@@ -219,6 +227,8 @@ if options.enableD1Inference:
         "keep nanoaodFlatTable_trackGNNSeederInferenceD1_*_*",
         "keep nanoaodFlatTable_trackGNND1SeedScore_*_*",
     ]
+if options.enableUParTInference:
+    output_commands.append("keep nanoaodFlatTable_upartJetTable_*_*")
 if options.isMC:
     output_commands += [
         "keep nanoaodFlatTable_genVertexTable_*_*",
