@@ -228,7 +228,10 @@ if options.enableD1Inference:
         "keep nanoaodFlatTable_trackGNND1SeedScore_*_*",
     ]
 if options.enableUParTInference:
-    output_commands.append("keep nanoaodFlatTable_upartJetTable_*_*")
+    output_commands += [
+        "keep nanoaodFlatTable_upartJetTable_*_*",
+        "keep nanoaodFlatTable_upartSourceJetTable_*_*",
+    ]
 if options.isMC:
     output_commands += [
         "keep nanoaodFlatTable_genVertexTable_*_*",

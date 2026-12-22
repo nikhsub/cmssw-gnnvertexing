@@ -18,8 +18,19 @@ slimmed electrons, applies AK4 PUPPI L2Relative/L3Absolute corrections, and
 runs the V1 raw tagger and combined-discriminator producers. CMSSW provides the
 `SimplePATJetFlatTableProducer` plugin through `PhysicsTools/NanoAOD`.
 
-These are release-provided CMSSW dependencies; this package adds no C++ plugin
-or model file. The helper retains the source defaults `pt > 2 GeV` and
+Before the PAT update sequence, `PATJetSourceIndexProducer` copies each source
+PAT jet and attaches the source collection position as the user integer
+`upartSourceJetIdx`. `updateJetCollection` consumes this indexed copy. The
+UParT table reads that user integer after all PAT updates, so it does not rely
+on `originalObjectRef()` identity surviving the update chain. A source table
+named `UParTSourceJet` records the full indexed input collection and its
+pre-update kinematics for identity/range validation. The table producer's
+direct `userInt()` access also makes a lost user integer fail the job instead
+of quietly writing an invalid identity.
+
+The model and tagger configuration are release-provided; this integration adds
+one small C++ producer to preserve the source PAT jet index. The helper retains
+the source defaults `pt > 2 GeV` and
 `abs(eta) < 2.5`. The NanoAOD output keep rule is conditional on UParT being
 enabled.
 
@@ -29,10 +40,10 @@ Each `UParTJet` row is an updated PAT jet passing the source cut. The default
 source collection is `slimmedJetsPuppi`.
 
 - `pt`, `eta`, `phi`, `mass`: updated AK4 PUPPI jet kinematics.
-- `jetIdx`, `jetIdxValid`: original-object key in the configured source PAT jet
-  collection, retained through `updateJetCollection`; `-1`/false if the
-  original reference is unavailable. This is a stable event-local source-row
-  identity, not the row number after the table cut.
+- `jetIdx`, `jetIdxValid`: source collection position embedded as
+  `upartSourceJetIdx` and retained through `updateJetCollection`. The index is
+  event-local, unique, and refers to `slimmedJetsPuppi` by default; it is not
+  the row number after the UParT table cut.
 - Raw V1 output branches, copied from the release `flav_names`: `probb`,
   `probbb`, `problepb`, `probc`, `probs`, `probu`, `probd`, `probg`,
   `probele`, `probmu`, `probtaup1h0p`, `probtaup1h1p`, `probtaup1h2p`,
@@ -56,6 +67,11 @@ generator-particle collection. It is also not a GV row index: this `simplelabel`
 GV table stores hadron vertex rows with merged-generator-particle `genPartIdx`
 references and has no `genJetIdx` column. No direct equality between
 `UParTJet_genJetIdx` and a GV index is meaningful.
+
+`UParTSourceJet` has `sourceIdx`, `pt`, `eta`, `phi`, and `mass` for every
+source PAT jet, before UParT corrections and table selection. Its `sourceIdx`
+sequence must be exactly `0..n-1`; `UParTJet_jetIdx` is checked for range and
+uniqueness against that sequence.
 
 The tagger output names and discriminator definitions come from the CMSSW
 release CFF; all entries in those lists are saved, so adding release-defined
@@ -81,11 +97,12 @@ python3 PhysicsTools/SimpleVertexTable/test/validate_upart_inference.py \
   phaseI1_upart_off.root phaseI1_upart_on.root
 ```
 
-The validator checks exact equality of all branches already present in the
+The validator checks NaN-aware equality of all branches already present in the
 UParT-off output, required raw score and combined-discriminator columns, finite
 scores/kinematics, table row lengths, the configured pT/eta cut, source jet
-identity uniqueness, and gen-jet index/sentinel validity. Empty per-event jet
-tables are accepted. It requires Python `uproot`, `awkward`, and `numpy`.
+identity range/uniqueness and source-order correspondence, and gen-jet
+index/sentinel validity. Empty per-event jet tables are accepted. It requires
+Python `uproot` and `awkward`.
 
 For data use the same pair of commands with `isMC=False` and the same data input
 file. UParT inference itself has no generator-truth dependency; flavor and

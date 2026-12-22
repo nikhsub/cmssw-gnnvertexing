@@ -55,9 +55,14 @@ def add_upart_v1_inference(
     # ---------------------------------------------------------
     # Rerun UParT through the standard PAT jet update machinery.
     # ---------------------------------------------------------
+    process.upartSourceJets = cms.EDProducer(
+        "PATJetSourceIndexProducer",
+        src=cms.InputTag(jet_source),
+    )
+    indexed_jet_source = "upartSourceJets"
     updateJetCollection(
         process,
-        jetSource=cms.InputTag(jet_source),
+        jetSource=cms.InputTag(indexed_jet_source),
         pvSource=cms.InputTag("offlineSlimmedPrimaryVertices"),
         pfCandidates=cms.InputTag("packedPFCandidates"),
         svSource=cms.InputTag("slimmedSecondaryVertices"),
@@ -118,23 +123,18 @@ def add_upart_v1_inference(
             doc="Updated AK4 PUPPI jet mass",
         ),
 
-        # The originalObjectRef is retained by updateJetCollection and points
-        # back to the source PAT jet. This key is stable within jet_source,
-        # including when the UParT pT/eta table cut removes other rows.
+        # PATJetSourceIndexProducer attaches this before updateJetCollection.
+        # PAT jet user data survives the update chain; the validator checks
+        # every selected row and verifies the index against UParTSourceJet.
         jetIdx=Var(
-            (
-                "? originalObjectRef().isNonnull() && "
-                "originalObjectRef().isAvailable() "
-                "? originalObjectRef().key() "
-                ": -1"
-            ),
+            "userInt('upartSourceJetIdx')",
             int,
             doc="Key in the configured source PAT jet collection; -1 if unavailable",
         ),
         jetIdxValid=Var(
-            "originalObjectRef().isNonnull() && originalObjectRef().isAvailable()",
+            "userInt('upartSourceJetIdx') >= 0",
             bool,
-            doc="One if jetIdx is a valid source-collection key",
+            doc="One if the explicitly preserved source PAT jet index is available",
         ),
 
         # Standard PAT generator-flavor labels.
@@ -330,6 +330,23 @@ def add_upart_v1_inference(
     # ---------------------------------------------------------
     # NanoAOD FlatTable.
     # ---------------------------------------------------------
+    process.upartSourceJetTable = cms.EDProducer(
+        "SimplePATJetFlatTableProducer",
+        src=cms.InputTag(indexed_jet_source),
+        cut=cms.string(""),
+        name=cms.string("UParTSourceJet"),
+        doc=cms.string("Source PAT jets with explicit collection-order indices for UParT identity validation"),
+        singleton=cms.bool(False),
+        extension=cms.bool(False),
+        variables=cms.PSet(
+            sourceIdx=Var("userInt('upartSourceJetIdx')", int, doc="Index in the configured source PAT jet collection"),
+            pt=Var("pt", float, precision=10, doc="Source PAT jet transverse momentum before UParT updates"),
+            eta=Var("eta", float, precision=10, doc="Source PAT jet pseudorapidity before UParT updates"),
+            phi=Var("phi", float, precision=10, doc="Source PAT jet azimuth before UParT updates"),
+            mass=Var("mass", float, precision=10, doc="Source PAT jet mass before UParT updates"),
+        ),
+    )
+
     process.upartJetTable = cms.EDProducer(
         "SimplePATJetFlatTableProducer",
         src=cms.InputTag(updated_jets),
@@ -351,11 +368,13 @@ def add_upart_v1_inference(
     _patAlgosToolsTask = getPatAlgosToolsTask(process)
 
     process.upartPath = cms.Path(
-        process.upartJetTable
+        process.upartSourceJets
+        * process.upartSourceJetTable
+        * process.upartJetTable
     )
 
     process.upartPath.associate(
         _patAlgosToolsTask
     )
 
-    return process 
+    return process

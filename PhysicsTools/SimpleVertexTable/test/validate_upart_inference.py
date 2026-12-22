@@ -2,14 +2,14 @@
 """Check opt-in UParT table contents and invariance of the existing output."""
 import argparse
 import math
+import numbers
 import sys
 
 try:
     import awkward as ak
-    import numpy as np
     import uproot
 except ImportError as exc:
-    raise SystemExit("validate_upart_inference.py requires uproot, awkward, and numpy") from exc
+    raise SystemExit("validate_upart_inference.py requires uproot and awkward") from exc
 
 
 def load(path):
@@ -21,7 +21,15 @@ def load(path):
 
 
 def equal_values(left, right):
-    return ak.to_list(left) == ak.to_list(right)
+    def equal(a, b):
+        if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+            return len(a) == len(b) and all(equal(x, y) for x, y in zip(a, b))
+        if isinstance(a, numbers.Real) and isinstance(b, numbers.Real):
+            if math.isnan(float(a)) and math.isnan(float(b)):
+                return True
+        return a == b
+
+    return equal(ak.to_list(left), ak.to_list(right))
 
 
 def validate_off_on(off_path, on_path):
@@ -36,15 +44,25 @@ def validate_off_on(off_path, on_path):
             raise AssertionError("off/on event identity differs: " + identity)
 
     u_part_names = {name for name in on_names if name.startswith("UParTJet_")}
+    source_names = {name for name in on_names if name.startswith("UParTSourceJet_")}
     count_name = "nUParTJet"
+    source_count_name = "nUParTSourceJet"
     if not u_part_names or count_name not in on_names:
         raise AssertionError("UParTJet table or count branch is missing")
-    if count_name in off_names or any(name.startswith("UParTJet_") for name in off_names):
+    if not source_names or source_count_name not in on_names:
+        raise AssertionError("UParTSourceJet identity table or count branch is missing")
+    if (count_name in off_names or source_count_name in off_names or
+            any(name.startswith(("UParTJet_", "UParTSourceJet_")) for name in off_names)):
         raise AssertionError("UParT branches unexpectedly exist in UParT-off output")
 
     # Every legacy branch must be bitwise-equivalent event by event.
-    legacy_off = off_names - {count_name} - {n for n in off_names if n.startswith("UParTJet_")}
-    legacy_on = on_names - {count_name} - {n for n in on_names if n.startswith("UParTJet_")}
+    u_part_counts = {count_name, source_count_name}
+    legacy_off = off_names - u_part_counts - {
+        n for n in off_names if n.startswith(("UParTJet_", "UParTSourceJet_"))
+    }
+    legacy_on = on_names - u_part_counts - {
+        n for n in on_names if n.startswith(("UParTJet_", "UParTSourceJet_"))
+    }
     if legacy_off != legacy_on:
         raise AssertionError("pre-existing branch sets differ between UParT-off/on outputs")
     for name in sorted(legacy_off):
@@ -68,8 +86,22 @@ def validate_off_on(off_path, on_path):
     missing = {"UParTJet_" + field for field in required} - u_part_names
     if missing:
         raise AssertionError("missing UParT table columns: " + ", ".join(sorted(missing)))
+    source_required = {
+        "UParTSourceJet_sourceIdx", "UParTSourceJet_pt", "UParTSourceJet_eta",
+        "UParTSourceJet_phi", "UParTSourceJet_mass",
+    }
+    missing_source = source_required - source_names
+    if missing_source:
+        raise AssertionError("missing source identity columns: " + ", ".join(sorted(missing_source)))
 
-    for event_idx, count in enumerate(ak.to_list(on[count_name])):
+    for event_idx, (count, source_count) in enumerate(zip(
+            ak.to_list(on[count_name]), ak.to_list(on[source_count_name]))):
+        source_indices = ak.to_list(on["UParTSourceJet_sourceIdx"][event_idx])
+        if len(source_indices) != source_count:
+            raise AssertionError(f"event {event_idx}: source index table length differs from {source_count_name}")
+        if source_indices != list(range(source_count)):
+            raise AssertionError(f"event {event_idx}: source indices do not correspond to source collection order")
+        source_index_set = set(source_indices)
         rows = {}
         for name in u_part_names:
             field = name[len("UParTJet_"):]
@@ -79,7 +111,8 @@ def validate_off_on(off_path, on_path):
                 raise AssertionError(f"event {event_idx}: {name} row count differs from {count_name}")
         if count == 0:
             continue
-        if len(set(rows["jetIdx"])) != count or not all(rows["jetIdxValid"]):
+        if (len(set(rows["jetIdx"])) != count or not all(rows["jetIdxValid"]) or
+                any(idx not in source_index_set for idx in rows["jetIdx"])):
             raise AssertionError(f"event {event_idx}: invalid or duplicate source jet identity")
         for field in (required - {
             "jetIdx", "jetIdxValid", "hadronFlavour", "partonFlavour",
